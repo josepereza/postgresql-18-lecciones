@@ -14,7 +14,7 @@ Edición: noviembre de 2026
 
 # Índice temático
 
-Actualización incluida: lecciones 30-45 sobre concurrencia, bloqueos,
+Actualización incluida: lecciones 30-46 sobre concurrencia, bloqueos,
 eventos, serialización, seguridad avanzada, observabilidad, mantenimiento y SQL avanzado. La
 numeración 20 no aparece en el historial disponible y no se inventa.
 
@@ -86,6 +86,8 @@ numeración 20 no aparece en el historial disponible y no se inventa.
 > SaaS</u>](#lección-22-row-level-security-rls-en-un-saas)
 >
 > [<u>Lección 42: Permisos futuros con ALTER DEFAULT PRIVILEGES</u>](#lección-42-permisos-futuros-con-alter-default-privileges)
+>
+> [<u>Lección 46: Privilegios por columna y SET ROLE</u>](#lección-46-privilegios-por-columna-y-set-role)
 
 **PL/pgSQL: funciones, procedimientos y triggers**
 
@@ -1585,6 +1587,214 @@ Documentación oficial: [ALTER DEFAULT PRIVILEGES](https://www.postgresql.org/do
 [privilegios](https://www.postgresql.org/docs/18/ddl-priv.html)
 y [funciones de comprobación](https://www.postgresql.org/docs/18/functions-info.html).
 
+## Lección 46 · Privilegios por columna y SET ROLE
+
+[<u>↑ Volver al índice</u>](#índice-temático)
+
+### Objetivo
+
+Crear un rol de inventario que pueda consultar el catálogo y modificar
+únicamente el stock. El empleado no podrá leer el coste interno ni actualizar
+el nombre o el precio del producto.
+
+El ejemplo debe ejecutarse en una base de pruebas con un usuario que pueda
+crear roles. `l46_inventario` es un rol `NOLOGIN`: representa un grupo de
+permisos, no una cuenta que se conecte directamente.
+
+### Datos mínimos
+
+```sql
+RESET ROLE;
+
+DROP SCHEMA IF EXISTS l46_tienda CASCADE;
+DROP ROLE IF EXISTS l46_inventario;
+
+CREATE SCHEMA l46_tienda;
+
+CREATE TABLE l46_tienda.productos (
+    producto_id integer PRIMARY KEY,
+    nombre text NOT NULL,
+    precio numeric(10,2) NOT NULL,
+    coste numeric(10,2) NOT NULL,
+    stock integer NOT NULL CHECK (stock >= 0)
+);
+
+INSERT INTO l46_tienda.productos VALUES
+    (1, 'Portátil', 899.00, 600.00, 10),
+    (2, 'Monitor',  249.00, 160.00,  6);
+
+CREATE ROLE l46_inventario NOLOGIN;
+```
+
+### Conceder el mínimo privilegio
+
+El rol necesita `USAGE` para resolver objetos dentro del esquema. En la tabla
+solo recibe lectura de las columnas públicas y actualización de `stock`.
+
+```sql
+REVOKE ALL ON SCHEMA l46_tienda FROM PUBLIC;
+
+GRANT USAGE ON SCHEMA l46_tienda TO l46_inventario;
+
+GRANT SELECT (producto_id, nombre, precio, stock)
+ON l46_tienda.productos
+TO l46_inventario;
+
+GRANT UPDATE (stock)
+ON l46_tienda.productos
+TO l46_inventario;
+
+GRANT l46_inventario TO CURRENT_USER
+WITH INHERIT FALSE, SET TRUE;
+```
+
+`INHERIT FALSE` evita utilizar automáticamente esos permisos. `SET TRUE`
+permite entrar explícitamente en el rol para probarlo.
+
+### Comprobar permisos sin provocar errores
+
+```sql
+SET ROLE l46_inventario;
+
+SELECT current_user;
+
+SELECT has_column_privilege(
+           'l46_tienda.productos', 'nombre', 'SELECT'
+       ) AS lee_nombre,
+       has_column_privilege(
+           'l46_tienda.productos', 'coste', 'SELECT'
+       ) AS lee_coste,
+       has_column_privilege(
+           'l46_tienda.productos', 'stock', 'UPDATE'
+       ) AS cambia_stock,
+       has_column_privilege(
+           'l46_tienda.productos', 'precio', 'UPDATE'
+       ) AS cambia_precio;
+```
+
+Resultados esperados:
+
+| current_user |
+|---|
+| l46_inventario |
+
+| lee_nombre | lee_coste | cambia_stock | cambia_precio |
+|---|---|---|---|
+| true | false | true | false |
+
+La consulta permitida no incluye `coste`:
+
+```sql
+SELECT producto_id, nombre, precio, stock
+FROM l46_tienda.productos
+ORDER BY producto_id;
+```
+
+| producto_id | nombre | precio | stock |
+|---:|---|---:|---:|
+| 1 | Portátil | 899.00 | 10 |
+| 2 | Monitor | 249.00 | 6 |
+
+### Actualización permitida
+
+```sql
+UPDATE l46_tienda.productos
+SET stock = stock + 5
+WHERE producto_id = 1
+RETURNING producto_id, nombre, stock;
+```
+
+Resultado esperado:
+
+| producto_id | nombre | stock |
+|---:|---|---:|
+| 1 | Portátil | 15 |
+
+El `UPDATE` necesita además `SELECT` sobre `stock` para calcular `stock + 5`,
+sobre `producto_id` para evaluar el `WHERE` y sobre las columnas usadas en
+`RETURNING`. Por eso se concedieron esas lecturas.
+
+```sql
+RESET ROLE;
+```
+
+### Ejercicio práctico
+
+El responsable de ofertas también debe poder cambiar `precio`, pero no
+`nombre`. Amplía el rol, verifica ambos permisos y rebaja el portátil en 50.
+
+### Solución paso a paso
+
+1. Como propietario, concede únicamente la columna nueva.
+
+```sql
+GRANT UPDATE (precio)
+ON l46_tienda.productos
+TO l46_inventario;
+```
+
+2. Entra de nuevo en el rol y verifica los permisos.
+
+```sql
+SET ROLE l46_inventario;
+
+SELECT has_column_privilege(
+           'l46_tienda.productos', 'precio', 'UPDATE'
+       ) AS cambia_precio,
+       has_column_privilege(
+           'l46_tienda.productos', 'nombre', 'UPDATE'
+       ) AS cambia_nombre;
+```
+
+Resultado esperado:
+
+| cambia_precio | cambia_nombre |
+|---|---|
+| true | false |
+
+3. Ejecuta la rebaja y vuelve al rol original.
+
+```sql
+UPDATE l46_tienda.productos
+SET precio = precio - 50
+WHERE producto_id = 1
+RETURNING producto_id, nombre, precio;
+
+RESET ROLE;
+```
+
+Resultado esperado:
+
+| producto_id | nombre | precio |
+|---:|---|---:|
+| 1 | Portátil | 849.00 |
+
+### Matices y buenas prácticas
+
+- Concede permisos a roles de grupo `NOLOGIN` y añade usuarios a esos roles.
+- Un permiso de tabla completa prevalece sobre los permisos de columna. Si ya
+  concediste `SELECT ON l46_tienda.productos`, revocar solo `SELECT(coste)` no
+  ocultará esa columna: primero debes revocar el permiso de tabla.
+- `UPDATE` suele necesitar también `SELECT` sobre las columnas leídas en la
+  expresión, el filtro o `RETURNING`.
+- Usa `has_column_privilege()` o `information_schema.column_privileges` para
+  comprobar permisos sin ejecutar deliberadamente una operación prohibida.
+- `RESET ROLE` restaura el contexto de la sesión después de una prueba.
+
+### PostgreSQL 18: novedad frente a concepto existente
+
+- Los privilegios por columna y `SET ROLE` no son novedades de PostgreSQL 18;
+  ya estaban disponibles en versiones anteriores, incluida PostgreSQL 10.
+- PostgreSQL 18 mantiene las opciones de membresía `INHERIT`, `SET` y `ADMIN`.
+  `SET TRUE` controla si un miembro puede ejecutar `SET ROLE`.
+- PostgreSQL 18 permite comprobar `SELECT`, `INSERT`, `UPDATE` y `REFERENCES`
+  por columna mediante `has_column_privilege()`.
+
+Documentación oficial: [GRANT](https://www.postgresql.org/docs/18/sql-grant.html),
+[privilegios](https://www.postgresql.org/docs/18/ddl-priv.html),
+[membresía de roles](https://www.postgresql.org/docs/18/role-membership.html)
+y [funciones de comprobación](https://www.postgresql.org/docs/18/functions-info.html).
+
 # PL/pgSQL: funciones, procedimientos y triggers
 
 Este bloque agrupa las lecciones relacionadas para estudiar el tema de
@@ -2277,7 +2487,7 @@ Orden sugerido si quieres repetir el curso desde cero:
 
 **Rendimiento:** Lección 8, Lección 21, Lección 44
 
-**Seguridad:** Lección 9, Lección 22
+**Seguridad:** Lección 9, Lección 22, Lección 42, Lección 46
 
 **PL/pgSQL:** Lección 10, Lección 11, Lección 12, Lección 43
 
