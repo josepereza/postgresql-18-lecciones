@@ -14,7 +14,7 @@ Edición: noviembre de 2026
 
 # Índice temático
 
-Actualización incluida: lecciones 30-46 sobre concurrencia, bloqueos,
+Actualización incluida: lecciones 30-47 sobre concurrencia, bloqueos,
 eventos, serialización, seguridad avanzada, observabilidad, mantenimiento y SQL avanzado. La
 numeración 20 no aparece en el historial disponible y no se inventa.
 
@@ -53,6 +53,8 @@ numeración 20 no aparece en el historial disponible y no se inventa.
 > jerarquías</u>](#lección-29-cte-recursiva-para-jerarquías)
 >
 > [<u>Lección 41: Sincronizar inventario con MERGE ... RETURNING</u>](#lección-41-sincronizar-inventario-con-merge--returning)
+>
+> [<u>Lección 47: LEFT JOIN LATERAL para el mejor detalle por pedido</u>](#lección-47-left-join-lateral-para-el-mejor-detalle-por-pedido)
 
 **Funciones de ventana**
 
@@ -799,6 +801,167 @@ y eliminación.
 Documentación oficial: [MERGE](https://www.postgresql.org/docs/18/sql-merge.html),
 [funciones auxiliares de MERGE](https://www.postgresql.org/docs/18/functions-merge-support.html)
 y [RETURNING](https://www.postgresql.org/docs/18/dml-returning.html).
+
+## Lección 47 · LEFT JOIN LATERAL para el mejor detalle por pedido
+
+[<u>↑ Volver al índice</u>](#índice-temático)
+
+### Objetivo
+
+Obtener la línea de mayor importe de cada pedido mediante una subconsulta que
+puede utilizar el `pedido_id` de la fila que está procesando.
+
+`LATERAL` hace que una subconsulta situada en `FROM` pueda referirse a las
+tablas escritas antes que ella. Se evalúa para cada fila de esas tablas.
+
+### Datos mínimos
+
+La tercera compra todavía no tiene líneas para mostrar por qué usamos
+`LEFT JOIN LATERAL` en vez de un `JOIN LATERAL` interno.
+
+```sql
+DROP TABLE IF EXISTS l47_lineas_pedido;
+DROP TABLE IF EXISTS l47_pedidos;
+
+CREATE TABLE l47_pedidos (
+    pedido_id integer PRIMARY KEY,
+    cliente text NOT NULL
+);
+
+CREATE TABLE l47_lineas_pedido (
+    linea_id integer PRIMARY KEY,
+    pedido_id integer NOT NULL
+        REFERENCES l47_pedidos(pedido_id),
+    producto text NOT NULL,
+    cantidad integer NOT NULL CHECK (cantidad > 0),
+    precio_unitario numeric(10,2) NOT NULL
+        CHECK (precio_unitario >= 0)
+);
+
+INSERT INTO l47_pedidos VALUES
+    (101, 'Ana'),
+    (102, 'Bruno'),
+    (103, 'Carla');
+
+INSERT INTO l47_lineas_pedido VALUES
+    (1, 101, 'Teclado', 2, 50.00),
+    (2, 101, 'Ratón',   1, 30.00),
+    (3, 102, 'Monitor', 1, 200.00),
+    (4, 102, 'Cable',   3, 10.00);
+```
+
+### Línea más valiosa de cada pedido
+
+```sql
+SELECT p.pedido_id,
+       p.cliente,
+       mejor.producto,
+       coalesce(mejor.subtotal, 0) AS mayor_subtotal
+FROM l47_pedidos AS p
+LEFT JOIN LATERAL (
+    SELECT l.producto,
+           l.cantidad * l.precio_unitario AS subtotal
+    FROM l47_lineas_pedido AS l
+    WHERE l.pedido_id = p.pedido_id
+    ORDER BY subtotal DESC, l.linea_id
+    LIMIT 1
+) AS mejor ON true
+ORDER BY p.pedido_id;
+```
+
+Resultado esperado:
+
+| pedido_id | cliente | producto | mayor_subtotal |
+|---:|---|---|---:|
+| 101 | Ana | Teclado | 100.00 |
+| 102 | Bruno | Monitor | 200.00 |
+| 103 | Carla | NULL | 0 |
+
+La subconsulta usa `p.pedido_id`, algo que no sería posible en ese punto sin
+`LATERAL`. Para cada pedido:
+
+1. busca únicamente sus líneas;
+2. calcula el subtotal;
+3. las ordena de mayor a menor;
+4. conserva una con `LIMIT 1`.
+
+`ON true` indica que no hace falta otra condición de unión: la correlación ya
+está dentro de la subconsulta. Al ser un `LEFT JOIN`, Carla permanece en el
+resultado aunque su subconsulta no devuelva filas.
+
+### Ejercicio práctico
+
+Devuelve las dos líneas más valiosas de cada pedido. Conserva también los
+pedidos sin líneas.
+
+### Solución paso a paso
+
+1. Mantén la correlación `l.pedido_id = p.pedido_id`.
+2. Cambia `LIMIT 1` por `LIMIT 2`.
+3. Incluye `linea_id` como segundo criterio para obtener un orden estable en
+   caso de empate.
+
+```sql
+SELECT p.pedido_id,
+       p.cliente,
+       top_lineas.producto,
+       coalesce(top_lineas.subtotal, 0) AS subtotal
+FROM l47_pedidos AS p
+LEFT JOIN LATERAL (
+    SELECT l.producto,
+           l.cantidad * l.precio_unitario AS subtotal,
+           l.linea_id
+    FROM l47_lineas_pedido AS l
+    WHERE l.pedido_id = p.pedido_id
+    ORDER BY subtotal DESC, l.linea_id
+    LIMIT 2
+) AS top_lineas ON true
+ORDER BY p.pedido_id,
+         top_lineas.subtotal DESC NULLS LAST,
+         top_lineas.linea_id;
+```
+
+Resultado esperado:
+
+| pedido_id | cliente | producto | subtotal |
+|---:|---|---|---:|
+| 101 | Ana | Teclado | 100.00 |
+| 101 | Ana | Ratón | 30.00 |
+| 102 | Bruno | Monitor | 200.00 |
+| 102 | Bruno | Cable | 30.00 |
+| 103 | Carla | NULL | 0 |
+
+### Matices y buenas prácticas
+
+- Usa `LEFT JOIN LATERAL` cuando deban conservarse filas cuyo cálculo lateral
+  no produzca resultados. Un `CROSS JOIN LATERAL` o `JOIN LATERAL` interno
+  eliminaría el pedido vacío.
+- Añade un criterio de desempate al usar `ORDER BY ... LIMIT`.
+- Para muchos pedidos, este patrón se beneficia de un índice que permita
+  localizar rápidamente sus líneas:
+
+```sql
+CREATE INDEX l47_lineas_pedido_id_idx
+ON l47_lineas_pedido (pedido_id);
+```
+
+- Revisa el plan con `EXPLAIN (ANALYZE, BUFFERS)` en datos reales. Una
+  subconsulta lateral puede ejecutarse repetidamente, una vez por cada fila de
+  la tabla izquierda.
+- Para obtener un único máximo global no necesitas `LATERAL`; úsalo cuando el
+  cálculo dependa de cada fila anterior.
+
+### PostgreSQL 18: novedad frente a concepto existente
+
+- `LATERAL` no es una novedad de PostgreSQL 18. PostgreSQL incorporó la opción
+  estándar SQL en la versión 9.3.
+- PostgreSQL 18 mantiene la evaluación por cada fila de la fuente izquierda.
+- La documentación actual recomienda especialmente `LEFT JOIN LATERAL` cuando
+  deben conservarse filas aunque la subconsulta no produzca resultados.
+
+Documentación oficial: [expresiones de tabla y LATERAL](https://www.postgresql.org/docs/18/queries-table-expressions.html),
+[SELECT](https://www.postgresql.org/docs/18/sql-select.html)
+y [notas de PostgreSQL 9.3](https://www.postgresql.org/docs/9.3/release-9-3.html).
 
 # Funciones de ventana
 
@@ -2482,6 +2645,8 @@ seguir siendo correcto.
 Orden sugerido si quieres repetir el curso desde cero:
 
 **Fundamentos SQL:** Lección 2, Lección 3, Lección 4, Lección 5
+
+**Consultas avanzadas:** Lección 29, Lección 41, Lección 47
 
 **Ventanas:** Lección 6, Lección 7, Lección 24, Lección 45
 
