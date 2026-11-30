@@ -14,7 +14,7 @@ Edición: noviembre de 2026
 
 # Índice temático
 
-Actualización incluida: lecciones 30-47 sobre concurrencia, bloqueos,
+Actualización incluida: lecciones 30-48 sobre concurrencia, bloqueos,
 eventos, serialización, seguridad avanzada, observabilidad, mantenimiento y SQL avanzado. La
 numeración 20 no aparece en el historial disponible y no se inventa.
 
@@ -34,6 +34,8 @@ numeración 20 no aparece en el historial disponible y no se inventa.
 >
 > [<u>Lección 23: Particionamiento por fecha y partition
 > pruning</u>](#lección-23-particionamiento-por-fecha-y-partition-pruning)
+>
+> [<u>Lección 48: Monitorizar tuplas muertas y comprobar VACUUM</u>](#lección-48-monitorizar-tuplas-muertas-y-comprobar-vacuum)
 
 **Consultas SQL, JOIN, subconsultas y CTE**
 
@@ -290,6 +292,129 @@ deja el espacio reutilizable.
 
 | **Versión:** MVCC y VACUUM son históricos. PostgreSQL 18 habilita checksums de páginas por defecto en clústeres nuevos creados con initdb. |
 |--------------------------------------------------------------------------------------------------------------------------------------------|
+
+## Lección 48 · Monitorizar tuplas muertas y comprobar VACUUM
+
+[<u>↑ Volver al índice</u>](#índice-temático)
+
+### Idea principal
+
+Un `UPDATE` no sobrescribe físicamente una fila: MVCC crea una versión
+nueva y deja la anterior como tupla muerta cuando ya no es visible. La
+vista `pg_stat_user_tables` permite vigilar estimaciones como
+`n_live_tup`, `n_dead_tup` y las fechas de `VACUUM` y `ANALYZE`.
+
+### Datos mínimos y ejemplo ejecutable
+
+```sql
+DROP TABLE IF EXISTS l48_pedidos;
+
+CREATE TABLE l48_pedidos (
+    pedido_id  integer PRIMARY KEY,
+    cliente_id integer NOT NULL,
+    estado     text NOT NULL
+               CHECK (estado IN ('pendiente', 'enviado'))
+);
+
+INSERT INTO l48_pedidos
+SELECT g, ((g - 1) % 100) + 1, 'pendiente'
+FROM generate_series(1, 1000) AS g;
+
+ANALYZE l48_pedidos;
+
+UPDATE l48_pedidos
+SET estado = 'enviado'
+WHERE pedido_id <= 200;
+
+ANALYZE l48_pedidos;
+
+SELECT count(*) AS total,
+       count(*) FILTER (WHERE estado = 'enviado') AS enviados,
+       count(*) FILTER (WHERE estado = 'pendiente') AS pendientes
+FROM l48_pedidos;
+```
+
+### Resultado exacto de los datos
+
+| total | enviados | pendientes |
+|---:|---:|---:|
+| 1000 | 200 | 800 |
+
+Consulta ahora las estadísticas:
+
+```sql
+SELECT pg_stat_clear_snapshot();
+
+SELECT relname,
+       n_live_tup,
+       n_dead_tup,
+       round(100.0 * n_dead_tup /
+             NULLIF(n_live_tup + n_dead_tup, 0), 2) AS pct_muertas,
+       last_analyze IS NOT NULL AS analizada,
+       last_vacuum
+FROM pg_stat_user_tables
+WHERE relname = 'l48_pedidos';
+```
+
+### Resultado esperado de la monitorización
+
+Debe aparecer una fila para `l48_pedidos`, con `analizada = true`, unas
+1000 filas vivas y alrededor de 200 muertas; el porcentaje orientativo es
+16,67 %. `last_vacuum` será normalmente `NULL` antes del ejercicio. Estas
+cifras son estimaciones acumuladas: pueden tardar aproximadamente un
+segundo en actualizarse y no deben compararse como si fueran un `count(*)`
+exacto.
+
+### Ejercicio práctico
+
+1. Ejecuta mantenimiento manual sobre la tabla.
+2. Comprueba que PostgreSQL registró el `VACUUM` y que la estimación de
+   tuplas muertas disminuyó.
+3. Consulta el límite nuevo de PostgreSQL 18 para el umbral de autovacuum.
+
+### Solución explicada paso a paso
+
+```sql
+-- Paso 1. Debe ejecutarse fuera de BEGIN/COMMIT.
+VACUUM (ANALYZE) l48_pedidos;
+
+-- Paso 2. Descarta una posible instantánea estadística anterior.
+SELECT pg_stat_clear_snapshot();
+
+SELECT relname,
+       n_live_tup,
+       n_dead_tup,
+       last_vacuum IS NOT NULL AS vacuum_manual_registrado,
+       vacuum_count,
+       analyze_count
+FROM pg_stat_user_tables
+WHERE relname = 'l48_pedidos';
+
+-- Paso 3. Parámetro incorporado en PostgreSQL 18.
+SHOW autovacuum_vacuum_max_threshold;
+```
+
+Resultado esperado: `vacuum_manual_registrado = true`, `vacuum_count >= 1`
+y `n_dead_tup` normalmente igual o muy próximo a 0. `n_live_tup` seguirá
+cerca de 1000 porque `VACUUM` retira versiones antiguas, no los pedidos
+vigentes. El valor predeterminado de
+`autovacuum_vacuum_max_threshold` es `100000000`; un administrador puede
+cambiarlo globalmente o por tabla.
+
+### PostgreSQL 18 y buenas prácticas
+
+`pg_stat_user_tables`, MVCC, `VACUUM` y `ANALYZE` ya existían antes de
+PostgreSQL 18. La novedad de la versión 18 es
+`autovacuum_vacuum_max_threshold`: limita el umbral calculado como el
+mínimo entre ese máximo y
+`autovacuum_vacuum_threshold + autovacuum_vacuum_scale_factor * filas`.
+
+- No desactives autovacuum como solución habitual.
+- No lances `VACUUM FULL` automáticamente: reescribe la tabla y necesita
+  un bloqueo más fuerte.
+- No tomes decisiones por una sola lectura; observa tendencias y
+  transacciones largas que puedan impedir la limpieza.
+- `VACUUM` no puede ejecutarse dentro de un bloque de transacción.
 
 ## Lección 15 · Transacciones, SAVEPOINT y RETURNING old/new
 
@@ -2657,7 +2782,7 @@ Orden sugerido si quieres repetir el curso desde cero:
 **PL/pgSQL:** Lección 10, Lección 11, Lección 12, Lección 43
 
 **Administración:** Lección 1, Lección 13, Lección 14, Lección 15,
-Lección 23
+Lección 23, Lección 48
 
 **Funciones PostgreSQL 18:** Lección 16, Lección 17, Lección 18, Lección
 19, Lección 25, Lección 26, Lección 27, Lección 28
