@@ -14,7 +14,7 @@ Edición: noviembre de 2026
 
 # Índice temático
 
-Actualización incluida: lecciones 30-48 sobre concurrencia, bloqueos,
+Actualización incluida: lecciones 30-49 sobre concurrencia, bloqueos,
 eventos, serialización, seguridad avanzada, observabilidad, mantenimiento y SQL avanzado. La
 numeración 20 no aparece en el historial disponible y no se inventa.
 
@@ -105,6 +105,8 @@ numeración 20 no aparece en el historial disponible y no se inventa.
 >
 > [<u>Lección 43: Triggers por sentencia con tablas de
 > transición</u>](#lección-43-triggers-por-sentencia-con-tablas-de-transición)
+>
+> [<u>Lección 49: Operaciones atómicas con GET DIAGNOSTICS y EXCEPTION</u>](#lección-49-operaciones-atómicas-con-get-diagnostics-y-exception)
 
 **Funciones y modelado específicos de PostgreSQL 18**
 
@@ -2424,6 +2426,200 @@ Documentación oficial: [CREATE TRIGGER](https://www.postgresql.org/docs/18/sql-
 [comportamiento de los triggers](https://www.postgresql.org/docs/18/trigger-definition.html)
 y [funciones trigger en PL/pgSQL](https://www.postgresql.org/docs/18/plpgsql-trigger.html).
 
+## Lección 49 · Operaciones atómicas con GET DIAGNOSTICS y EXCEPTION
+
+[<u>↑ Volver al índice</u>](#índice-temático)
+
+### Objetivo
+
+Crear una función de negocio que descuente existencias y añada una línea de
+pedido como una sola operación. Usaremos:
+
+- `GET DIAGNOSTICS ... ROW_COUNT` para saber si el `UPDATE` encontró stock;
+- `RAISE EXCEPTION` para señalar una condición de negocio;
+- un bloque `EXCEPTION` para convertir errores concretos en mensajes útiles;
+- la subtransacción implícita del bloque para evitar descuentos parciales.
+
+### Datos mínimos reproducibles
+
+```sql
+DROP TABLE IF EXISTS l49_lineas;
+DROP TABLE IF EXISTS l49_pedidos;
+DROP TABLE IF EXISTS l49_productos;
+
+CREATE TABLE l49_productos (
+    producto_id integer PRIMARY KEY,
+    nombre text NOT NULL,
+    stock integer NOT NULL CHECK (stock >= 0)
+);
+
+CREATE TABLE l49_pedidos (
+    pedido_id integer PRIMARY KEY
+);
+
+CREATE TABLE l49_lineas (
+    pedido_id integer REFERENCES l49_pedidos,
+    producto_id integer REFERENCES l49_productos,
+    cantidad integer NOT NULL CHECK (cantidad > 0),
+    PRIMARY KEY (pedido_id, producto_id)
+);
+
+INSERT INTO l49_productos VALUES
+    (1, 'Teclado', 5),
+    (2, 'Ratón', 2);
+
+INSERT INTO l49_pedidos VALUES (101), (102);
+```
+
+### Función PL/pgSQL
+
+```sql
+CREATE OR REPLACE FUNCTION l49_agregar_linea(
+    p_pedido integer,
+    p_producto integer,
+    p_cantidad integer
+)
+RETURNS text
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_filas bigint;
+    v_nombre text;
+    v_mensaje text;
+BEGIN
+    IF p_cantidad <= 0 THEN
+        RETURN 'ERROR: la cantidad debe ser positiva';
+    END IF;
+
+    SELECT nombre
+    INTO STRICT v_nombre
+    FROM l49_productos
+    WHERE producto_id = p_producto;
+
+    UPDATE l49_productos
+    SET stock = stock - p_cantidad
+    WHERE producto_id = p_producto
+      AND stock >= p_cantidad;
+
+    GET DIAGNOSTICS v_filas = ROW_COUNT;
+
+    IF v_filas = 0 THEN
+        RAISE EXCEPTION USING
+            ERRCODE = 'P0001',
+            MESSAGE = 'stock insuficiente';
+    END IF;
+
+    INSERT INTO l49_lineas (pedido_id, producto_id, cantidad)
+    VALUES (p_pedido, p_producto, p_cantidad);
+
+    RETURN format('OK: %s x %s', p_cantidad, v_nombre);
+
+EXCEPTION
+    WHEN no_data_found THEN
+        RETURN 'ERROR: producto inexistente';
+    WHEN unique_violation THEN
+        RETURN 'ERROR: línea duplicada';
+    WHEN SQLSTATE 'P0001' THEN
+        GET STACKED DIAGNOSTICS v_mensaje = MESSAGE_TEXT;
+        RETURN 'ERROR: ' || v_mensaje;
+END;
+$$;
+```
+
+### Prueba y resultados esperados
+
+```sql
+SELECT l49_agregar_linea(101, 1, 3) AS resultado;
+SELECT l49_agregar_linea(102, 1, 4) AS resultado;
+SELECT l49_agregar_linea(101, 1, 1) AS resultado;
+```
+
+| llamada | resultado esperado |
+|---|---|
+| pedido 101, Teclado, cantidad 3 | `OK: 3 x Teclado` |
+| pedido 102, Teclado, cantidad 4 | `ERROR: stock insuficiente` |
+| pedido 101, Teclado, cantidad 1 | `ERROR: línea duplicada` |
+
+Comprueba el estado final:
+
+```sql
+SELECT producto_id, nombre, stock
+FROM l49_productos
+ORDER BY producto_id;
+
+SELECT pedido_id, producto_id, cantidad
+FROM l49_lineas
+ORDER BY pedido_id, producto_id;
+```
+
+| producto_id | nombre | stock |
+|---:|---|---:|
+| 1 | Teclado | 2 |
+| 2 | Ratón | 2 |
+
+| pedido_id | producto_id | cantidad |
+|---:|---:|---:|
+| 101 | 1 | 3 |
+
+El tercer intento llegó a descontar temporalmente una unidad, pero el
+`INSERT` produjo `unique_violation`. PostgreSQL revirtió todos los cambios del
+bloque antes de ejecutar el manejador, por eso el stock del teclado sigue en
+2.
+
+### Ejercicio práctico
+
+Registra un ratón en el pedido 102 y después intenta registrar otro en el mismo
+pedido. Comprueba el stock y las líneas.
+
+### Solución paso a paso
+
+1. La primera llamada consume una de las dos unidades disponibles.
+2. La segunda llamada descuenta temporalmente la última unidad, pero el
+   `INSERT` encuentra una línea duplicada y revierte ese descuento.
+3. Consulta ambas tablas para verificarlo.
+
+```sql
+SELECT l49_agregar_linea(102, 2, 1) AS resultado;
+SELECT l49_agregar_linea(102, 2, 1) AS resultado;
+
+SELECT producto_id, stock
+FROM l49_productos
+WHERE producto_id = 2;
+
+SELECT pedido_id, producto_id, cantidad
+FROM l49_lineas
+WHERE pedido_id = 102;
+```
+
+Resultados esperados:
+
+| primera llamada | segunda llamada | stock del Ratón | línea conservada |
+|---|---|---:|---|
+| `OK: 1 x Ratón` | `ERROR: línea duplicada` | 1 | `(102, 2, 1)` |
+
+### Buenas prácticas
+
+- Captura condiciones concretas como `unique_violation`; evita `WHEN OTHERS`
+  salvo que registres y vuelvas a lanzar los errores inesperados.
+- No examines textos de error para tomar decisiones: usa nombres de condición
+  o códigos `SQLSTATE`.
+- Los bloques con `EXCEPTION` tienen coste adicional. Úsalos alrededor de la
+  unidad de trabajo que realmente necesite recuperación.
+- En una API real puede ser preferible devolver un tipo estructurado o dejar
+  que la aplicación gestione el error, en lugar de devolver texto.
+
+### PostgreSQL 18: novedad frente a concepto existente
+
+`GET DIAGNOSTICS`, `ROW_COUNT`, los manejadores `EXCEPTION` y las
+subtransacciones implícitas son anteriores a PostgreSQL 18. PostgreSQL 18 sí
+añadió `=>` como sintaxis admitida para argumentos nombrados de cursores en
+PL/pgSQL, pero esa novedad no interviene en esta función.
+
+Documentación oficial: [estado de una sentencia y GET DIAGNOSTICS](https://www.postgresql.org/docs/18/plpgsql-statements.html),
+[manejo de errores](https://www.postgresql.org/docs/18/plpgsql-control-structures.html),
+[RAISE](https://www.postgresql.org/docs/18/plpgsql-errors-and-messages.html)
+y [transacciones en PL/pgSQL](https://www.postgresql.org/docs/18/plpgsql-transactions.html).
+
 # Funciones y modelado específicos de PostgreSQL 18
 
 Este bloque agrupa las lecciones relacionadas para estudiar el tema de
@@ -2779,7 +2975,7 @@ Orden sugerido si quieres repetir el curso desde cero:
 
 **Seguridad:** Lección 9, Lección 22, Lección 42, Lección 46
 
-**PL/pgSQL:** Lección 10, Lección 11, Lección 12, Lección 43
+**PL/pgSQL:** Lección 10, Lección 11, Lección 12, Lección 43, Lección 49
 
 **Administración:** Lección 1, Lección 13, Lección 14, Lección 15,
 Lección 23, Lección 48
