@@ -14,7 +14,7 @@ Edición: noviembre de 2026
 
 # Índice temático
 
-Actualización incluida: lecciones 30-49 sobre concurrencia, bloqueos,
+Actualización incluida: lecciones 30-50 sobre concurrencia, bloqueos,
 eventos, serialización, seguridad avanzada, observabilidad, mantenimiento y SQL avanzado. La
 numeración 20 no aparece en el historial disponible y no se inventa.
 
@@ -57,6 +57,8 @@ numeración 20 no aparece en el historial disponible y no se inventa.
 > [<u>Lección 41: Sincronizar inventario con MERGE ... RETURNING</u>](#lección-41-sincronizar-inventario-con-merge--returning)
 >
 > [<u>Lección 47: LEFT JOIN LATERAL para el mejor detalle por pedido</u>](#lección-47-left-join-lateral-para-el-mejor-detalle-por-pedido)
+>
+> [<u>Lección 50: Informes con GROUPING SETS y subtotales</u>](#lección-50-informes-con-grouping-sets-y-subtotales)
 
 **Funciones de ventana**
 
@@ -1089,6 +1091,223 @@ ON l47_lineas_pedido (pedido_id);
 Documentación oficial: [expresiones de tabla y LATERAL](https://www.postgresql.org/docs/18/queries-table-expressions.html),
 [SELECT](https://www.postgresql.org/docs/18/sql-select.html)
 y [notas de PostgreSQL 9.3](https://www.postgresql.org/docs/9.3/release-9-3.html).
+
+## Lección 50 · Informes con GROUPING SETS y subtotales
+
+[<u>↑ Volver al índice</u>](#índice-temático)
+
+### Objetivo
+
+Crear en una sola consulta un informe con:
+
+- ventas por cliente y categoría;
+- subtotal de cada cliente;
+- total general.
+
+`GROUPING SETS` evita ejecutar varias consultas y unirlas con `UNION ALL`.
+Repasaremos además `JOIN` y una CTE para separar el cálculo base del informe.
+
+### Datos mínimos reproducibles
+
+```sql
+DROP TABLE IF EXISTS l50_lineas;
+DROP TABLE IF EXISTS l50_pedidos;
+DROP TABLE IF EXISTS l50_productos;
+DROP TABLE IF EXISTS l50_clientes;
+
+CREATE TABLE l50_clientes (
+    cliente_id integer PRIMARY KEY,
+    nombre text NOT NULL
+);
+
+CREATE TABLE l50_productos (
+    producto_id integer PRIMARY KEY,
+    nombre text NOT NULL,
+    categoria text NOT NULL
+);
+
+CREATE TABLE l50_pedidos (
+    pedido_id integer PRIMARY KEY,
+    cliente_id integer NOT NULL REFERENCES l50_clientes
+);
+
+CREATE TABLE l50_lineas (
+    pedido_id integer REFERENCES l50_pedidos,
+    producto_id integer REFERENCES l50_productos,
+    cantidad integer NOT NULL CHECK (cantidad > 0),
+    precio_unitario numeric(10,2) NOT NULL,
+    PRIMARY KEY (pedido_id, producto_id)
+);
+
+INSERT INTO l50_clientes VALUES
+    (1, 'Ana'),
+    (2, 'Luis');
+
+INSERT INTO l50_productos VALUES
+    (1, 'Teclado', 'Periféricos'),
+    (2, 'SSD',     'Almacenamiento'),
+    (3, 'Monitor', 'Pantallas'),
+    (4, 'Cable',   'Accesorios');
+
+INSERT INTO l50_pedidos VALUES
+    (101, 1),
+    (102, 2);
+
+INSERT INTO l50_lineas VALUES
+    (101, 1, 2,  50.00),
+    (101, 2, 1,  80.00),
+    (102, 3, 1, 300.00),
+    (102, 4, 2,  10.00);
+```
+
+### Consulta principal
+
+```sql
+WITH ventas AS (
+    SELECT c.nombre AS cliente,
+           pr.categoria,
+           l.cantidad * l.precio_unitario AS importe
+    FROM l50_lineas AS l
+    JOIN l50_pedidos AS pe
+      ON pe.pedido_id = l.pedido_id
+    JOIN l50_clientes AS c
+      ON c.cliente_id = pe.cliente_id
+    JOIN l50_productos AS pr
+      ON pr.producto_id = l.producto_id
+)
+SELECT CASE
+           WHEN GROUPING(cliente) = 1 THEN 'TOTAL GENERAL'
+           ELSE cliente
+       END AS cliente,
+       CASE
+           WHEN GROUPING(cliente) = 1 THEN 'TODAS'
+           WHEN GROUPING(categoria) = 1 THEN 'TOTAL CLIENTE'
+           ELSE categoria
+       END AS categoria,
+       GROUPING(cliente, categoria) AS nivel,
+       sum(importe) AS total
+FROM ventas
+GROUP BY GROUPING SETS (
+    (cliente, categoria),
+    (cliente),
+    ()
+)
+ORDER BY GROUPING(cliente),
+         cliente NULLS LAST,
+         GROUPING(categoria),
+         categoria NULLS LAST;
+```
+
+### Resultado esperado
+
+| cliente | categoria | nivel | total |
+|---|---|---:|---:|
+| Ana | Almacenamiento | 0 | 80.00 |
+| Ana | Periféricos | 0 | 100.00 |
+| Ana | TOTAL CLIENTE | 1 | 180.00 |
+| Luis | Accesorios | 0 | 20.00 |
+| Luis | Pantallas | 0 | 300.00 |
+| Luis | TOTAL CLIENTE | 1 | 320.00 |
+| TOTAL GENERAL | TODAS | 3 | 500.00 |
+
+Los conjuntos significan:
+
+- `(cliente, categoria)`: detalle, con `nivel = 0`;
+- `(cliente)`: subtotal por cliente, con `nivel = 1`;
+- `()`: total general, con `nivel = 3`.
+
+`GROUPING()` es más seguro que comprobar `IS NULL`: un dato real también
+podría contener `NULL`, mientras que la máscara identifica qué expresiones no
+forman parte del conjunto que produjo la fila.
+
+### Ejercicio práctico
+
+Añade totales por categoría para todos los clientes. Deben aparecer también
+los niveles `2`, sin perder los detalles, subtotales de cliente ni el total
+general.
+
+### Solución paso a paso
+
+1. Añade el conjunto `(categoria)`.
+2. Cuando falta `cliente`, etiqueta la fila como `TODOS LOS CLIENTES`.
+3. Ordena por la máscara `nivel` para comprobar los cuatro tipos de fila.
+
+```sql
+WITH ventas AS (
+    SELECT c.nombre AS cliente,
+           pr.categoria,
+           l.cantidad * l.precio_unitario AS importe
+    FROM l50_lineas AS l
+    JOIN l50_pedidos AS pe
+      ON pe.pedido_id = l.pedido_id
+    JOIN l50_clientes AS c
+      ON c.cliente_id = pe.cliente_id
+    JOIN l50_productos AS pr
+      ON pr.producto_id = l.producto_id
+), informe AS (
+    SELECT cliente,
+           categoria,
+           GROUPING(cliente, categoria) AS nivel,
+           sum(importe) AS total
+    FROM ventas
+    GROUP BY GROUPING SETS (
+        (cliente, categoria),
+        (cliente),
+        (categoria),
+        ()
+    )
+)
+SELECT CASE
+           WHEN nivel IN (2, 3) THEN
+               CASE WHEN nivel = 3
+                    THEN 'TOTAL GENERAL'
+                    ELSE 'TODOS LOS CLIENTES'
+               END
+           ELSE cliente
+       END AS cliente,
+       CASE
+           WHEN nivel = 1 THEN 'TOTAL CLIENTE'
+           WHEN nivel = 3 THEN 'TODAS'
+           ELSE categoria
+       END AS categoria,
+       nivel,
+       total
+FROM informe
+ORDER BY nivel, cliente NULLS LAST, categoria NULLS LAST;
+```
+
+Las cuatro filas nuevas de nivel `2` deben ser:
+
+| cliente | categoria | nivel | total |
+|---|---|---:|---:|
+| TODOS LOS CLIENTES | Accesorios | 2 | 20.00 |
+| TODOS LOS CLIENTES | Almacenamiento | 2 | 80.00 |
+| TODOS LOS CLIENTES | Pantallas | 2 | 300.00 |
+| TODOS LOS CLIENTES | Periféricos | 2 | 100.00 |
+
+El resultado completo contiene 11 filas: cuatro detalles, dos subtotales por
+cliente, cuatro totales por categoría y un total general de `500.00`.
+
+### Buenas prácticas
+
+- Usa `GROUPING()` para distinguir subtotales de valores `NULL` reales.
+- Elige solo los conjuntos necesarios: `CUBE` genera todas las combinaciones y
+  puede producir muchas filas.
+- `ROLLUP(cliente, categoria)` es un atajo para los tres conjuntos usados en
+  la consulta principal, pero `GROUPING SETS` hace explícita la intención.
+- Revisa el plan y el volumen antes de usar agrupaciones complejas en tablas
+  grandes.
+
+### PostgreSQL 18: novedad frente a concepto existente
+
+`GROUPING SETS`, `ROLLUP`, `CUBE` y `GROUPING()` no son novedades de
+PostgreSQL 18: PostgreSQL los incorporó en la versión 9.5. PostgreSQL 18
+mantiene estas operaciones y documenta `GROUPING()` como una máscara de bits;
+la expresión situada más a la derecha corresponde al bit menos significativo.
+
+Documentación oficial: [GROUPING SETS, CUBE y ROLLUP](https://www.postgresql.org/docs/18/queries-table-expressions.html),
+[función GROUPING](https://www.postgresql.org/docs/18/functions-aggregate.html)
+y [documentación de PostgreSQL 9.5](https://www.postgresql.org/docs/9.5/queries-table-expressions.html).
 
 # Funciones de ventana
 
@@ -2967,7 +3186,7 @@ Orden sugerido si quieres repetir el curso desde cero:
 
 **Fundamentos SQL:** Lección 2, Lección 3, Lección 4, Lección 5
 
-**Consultas avanzadas:** Lección 29, Lección 41, Lección 47
+**Consultas avanzadas:** Lección 29, Lección 41, Lección 47, Lección 50
 
 **Ventanas:** Lección 6, Lección 7, Lección 24, Lección 45
 
