@@ -14,7 +14,7 @@ Edición: noviembre de 2026
 
 # Índice temático
 
-Actualización incluida: lecciones 30-50 sobre concurrencia, bloqueos,
+Actualización incluida: lecciones 30-51 sobre concurrencia, bloqueos,
 eventos, serialización, seguridad avanzada, observabilidad, mantenimiento y SQL avanzado. La
 numeración 20 no aparece en el historial disponible y no se inventa.
 
@@ -72,6 +72,8 @@ numeración 20 no aparece en el historial disponible y no se inventa.
 > EXCLUDE</u>](#lección-24-marcos-groups-y-exclude)
 >
 > [<u>Lección 45: Ventanas móviles por tiempo con RANGE</u>](#lección-45-ventanas-móviles-por-tiempo-con-range)
+>
+> [<u>Lección 51: LAST_VALUE y el marco completo de la partición</u>](#lección-51-last_value-y-el-marco-completo-de-la-partición)
 
 **Índices, EXPLAIN y rendimiento**
 
@@ -1592,6 +1594,163 @@ tres días es solo `80`. En cambio, `ROWS` retrocede hasta las filas del 5 y del
 Documentación oficial: [expresiones y marcos de ventana](https://www.postgresql.org/docs/18/sql-expressions.html),
 [funciones de ventana](https://www.postgresql.org/docs/18/functions-window.html)
 y [novedades de PostgreSQL 11](https://www.postgresql.org/docs/11/release-11.html).
+
+## Lección 51 · LAST_VALUE y el marco completo de la partición
+
+[<u>↑ Volver al índice</u>](#índice-temático)
+
+### Objetivo
+
+Comparar cada pedido con el pedido más reciente del mismo cliente y evitar una
+trampa habitual: `LAST_VALUE()` trabaja sobre el **marco**, no necesariamente
+sobre toda la partición.
+
+Con `ORDER BY`, el marco predeterminado termina en la fila actual y sus pares.
+Por eso, si el orden es único, `LAST_VALUE(total)` sin un marco explícito suele
+devolver el total de la propia fila.
+
+### Datos mínimos reproducibles
+
+```sql
+DROP TABLE IF EXISTS l51_pedidos;
+
+CREATE TABLE l51_pedidos (
+    pedido_id integer PRIMARY KEY,
+    cliente text NOT NULL,
+    fecha date NOT NULL,
+    total numeric(10,2) NOT NULL CHECK (total >= 0)
+);
+
+INSERT INTO l51_pedidos VALUES
+    (101, 'Ana',  '2026-01-10', 100.00),
+    (102, 'Ana',  '2026-01-20', 150.00),
+    (103, 'Ana',  '2026-02-05', 120.00),
+    (201, 'Luis', '2026-01-15', 200.00),
+    (202, 'Luis', '2026-02-01', 180.00);
+```
+
+### Ver el problema y corregirlo
+
+```sql
+SELECT cliente,
+       pedido_id,
+       fecha,
+       total,
+       last_value(total) OVER (
+           PARTITION BY cliente
+           ORDER BY fecha, pedido_id
+       ) AS ultimo_con_marco_predeterminado,
+       last_value(total) OVER (
+           PARTITION BY cliente
+           ORDER BY fecha, pedido_id
+           ROWS BETWEEN UNBOUNDED PRECEDING
+                    AND UNBOUNDED FOLLOWING
+       ) AS ultimo_total_cliente
+FROM l51_pedidos
+ORDER BY cliente, fecha, pedido_id;
+```
+
+### Resultado esperado
+
+| cliente | pedido_id | fecha | total | último predeterminado | último del cliente |
+|---|---:|---|---:|---:|---:|
+| Ana | 101 | 2026-01-10 | 100.00 | 100.00 | 120.00 |
+| Ana | 102 | 2026-01-20 | 150.00 | 150.00 | 120.00 |
+| Ana | 103 | 2026-02-05 | 120.00 | 120.00 | 120.00 |
+| Luis | 201 | 2026-01-15 | 200.00 | 200.00 | 180.00 |
+| Luis | 202 | 2026-02-01 | 180.00 | 180.00 | 180.00 |
+
+El marco corregido comienza en la primera fila y termina en la última de la
+partición. Así, todas las filas de Ana ven `120.00` como último total y las de
+Luis ven `180.00`.
+
+Podemos calcular directamente la diferencia:
+
+```sql
+SELECT cliente,
+       pedido_id,
+       total,
+       total - last_value(total) OVER (
+           PARTITION BY cliente
+           ORDER BY fecha, pedido_id
+           ROWS BETWEEN UNBOUNDED PRECEDING
+                    AND UNBOUNDED FOLLOWING
+       ) AS diferencia_con_ultimo
+FROM l51_pedidos
+ORDER BY cliente, fecha, pedido_id;
+```
+
+| cliente | pedido_id | total | diferencia_con_ultimo |
+|---|---:|---:|---:|
+| Ana | 101 | 100.00 | -20.00 |
+| Ana | 102 | 150.00 | 30.00 |
+| Ana | 103 | 120.00 | 0.00 |
+| Luis | 201 | 200.00 | 20.00 |
+| Luis | 202 | 180.00 | 0.00 |
+
+### Ejercicio práctico
+
+Obtén una sola fila por cliente con el total de su primer pedido, el total del
+último y la evolución entre ambos.
+
+### Solución paso a paso
+
+1. Define una ventana nombrada para no repetir el marco.
+2. Usa `FIRST_VALUE()` y `LAST_VALUE()` sobre la misma ventana completa.
+3. Usa `DISTINCT` porque los valores calculados son iguales en todas las filas
+   de cada cliente.
+
+```sql
+WITH evolucion AS (
+    SELECT cliente,
+           first_value(total) OVER periodo AS primer_total,
+           last_value(total)  OVER periodo AS ultimo_total
+    FROM l51_pedidos
+    WINDOW periodo AS (
+        PARTITION BY cliente
+        ORDER BY fecha, pedido_id
+        ROWS BETWEEN UNBOUNDED PRECEDING
+                 AND UNBOUNDED FOLLOWING
+    )
+)
+SELECT DISTINCT cliente,
+       primer_total,
+       ultimo_total,
+       ultimo_total - primer_total AS cambio
+FROM evolucion
+ORDER BY cliente;
+```
+
+Resultado esperado:
+
+| cliente | primer_total | ultimo_total | cambio |
+|---|---:|---:|---:|
+| Ana | 100.00 | 120.00 | 20.00 |
+| Luis | 200.00 | 180.00 | -20.00 |
+
+### Buenas prácticas y matices
+
+- Añade un desempate estable, como `pedido_id`, si varias filas tienen la
+  misma fecha.
+- No confundas partición y marco: la partición contiene todas las filas del
+  cliente; el marco puede contener solo una parte de ellas.
+- `UNBOUNDED FOLLOWING` obliga al marco a llegar hasta la última fila.
+- PostgreSQL no implementa `IGNORE NULLS` para `FIRST_VALUE`, `LAST_VALUE`,
+  `LAG` o `LEAD`; usa siempre el comportamiento `RESPECT NULLS`.
+- Para obtener solo el último pedido también podrías usar `DISTINCT ON` o una
+  subconsulta lateral; el marco es útil cuando quieres conservar cada fila y
+  compararla con el final.
+
+### PostgreSQL 18: novedad frente a concepto existente
+
+`FIRST_VALUE`, `LAST_VALUE` y el marco predeterminado no son novedades de
+PostgreSQL 18; la documentación de PostgreSQL 8.4 ya describía este
+comportamiento. PostgreSQL 18 mantiene la misma semántica y sigue sin admitir
+la opción estándar `IGNORE NULLS` para estas funciones.
+
+Documentación oficial: [funciones de ventana](https://www.postgresql.org/docs/18/functions-window.html),
+[sintaxis de marcos](https://www.postgresql.org/docs/18/sql-expressions.html)
+y [documentación de PostgreSQL 8.4](https://www.postgresql.org/docs/8.4/functions-window.html).
 
 # Índices, EXPLAIN y rendimiento
 
@@ -3188,7 +3347,7 @@ Orden sugerido si quieres repetir el curso desde cero:
 
 **Consultas avanzadas:** Lección 29, Lección 41, Lección 47, Lección 50
 
-**Ventanas:** Lección 6, Lección 7, Lección 24, Lección 45
+**Ventanas:** Lección 6, Lección 7, Lección 24, Lección 45, Lección 51
 
 **Rendimiento:** Lección 8, Lección 21, Lección 44
 
