@@ -14,7 +14,7 @@ Edición: noviembre de 2026
 
 # Índice temático
 
-Actualización incluida: lecciones 30-51 sobre concurrencia, bloqueos,
+Actualización incluida: lecciones 30-52 sobre concurrencia, bloqueos,
 eventos, serialización, seguridad avanzada, observabilidad, mantenimiento y SQL avanzado. La
 numeración 20 no aparece en el historial disponible y no se inventa.
 
@@ -84,6 +84,8 @@ numeración 20 no aparece en el historial disponible y no se inventa.
 > real</u>](#lección-21-explain-analyze-estimado-vs-real)
 >
 > [<u>Lección 44: Índices parciales y consultas cubiertas</u>](#lección-44-índices-parciales-y-consultas-cubiertas)
+>
+> [<u>Lección 52: B-tree skip scan en PostgreSQL 18</u>](#lección-52-b-tree-skip-scan-en-postgresql-18)
 
 **Roles, permisos y seguridad**
 
@@ -2009,6 +2011,166 @@ Documentación oficial: [índices parciales](https://www.postgresql.org/docs/18/
 [consultas cubiertas e Index Only Scan](https://www.postgresql.org/docs/18/indexes-index-only-scans.html)
 y [uso de EXPLAIN](https://www.postgresql.org/docs/18/using-explain.html).
 
+## Lección 52 · B-tree skip scan en PostgreSQL 18
+
+[<u>↑ Volver al índice</u>](#índice-temático)
+
+### Objetivo
+
+Comprobar una novedad de PostgreSQL 18: un índice B-tree multicolumna puede
+resultar útil aunque la consulta no filtre la primera columna.
+
+Con un índice `(categoria, precio)`, las versiones anteriores aprovechaban
+mejor una condición sobre `categoria`. PostgreSQL 18 puede realizar varias
+búsquedas internas —una por cada categoría— para encontrar un precio muy
+selectivo. Esta optimización se denomina **skip scan**.
+
+### Datos mínimos reproducibles
+
+Crearemos 30 000 productos, repartidos entre solo tres categorías. Cada precio
+entero de `1.00` a `10000.00` aparece exactamente una vez por categoría.
+
+```sql
+DROP TABLE IF EXISTS l52_productos;
+
+CREATE TABLE l52_productos (
+    producto_id integer PRIMARY KEY,
+    categoria text NOT NULL,
+    precio numeric(10,2) NOT NULL CHECK (precio > 0)
+);
+
+INSERT INTO l52_productos (producto_id, categoria, precio)
+SELECT g,
+       CASE (g - 1) % 3
+           WHEN 0 THEN 'Portátiles'
+           WHEN 1 THEN 'Monitores'
+           ELSE 'Accesorios'
+       END,
+       (((g - 1) / 3) + 1)::numeric(10,2)
+FROM generate_series(1, 30000) AS g;
+
+CREATE INDEX l52_categoria_precio_idx
+ON l52_productos (categoria, precio)
+INCLUDE (producto_id);
+
+VACUUM (ANALYZE) l52_productos;
+```
+
+`categoria` es la primera clave, pero la consulta siguiente filtra únicamente
+por la segunda:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+SELECT categoria, producto_id, precio
+FROM l52_productos
+WHERE precio = 9999.00;
+```
+
+### Plan esperado
+
+En PostgreSQL 18 es razonable obtener un fragmento parecido a este:
+
+```text
+Index Only Scan using l52_categoria_precio_idx on l52_productos
+  Index Cond: (precio = 9999.00)
+  Heap Fetches: 0
+  Index Searches: 3
+```
+
+`Index Searches: 3` indica que PostgreSQL hizo búsquedas equivalentes a:
+
+```text
+categoria = 'Accesorios' AND precio = 9999.00
+categoria = 'Monitores'  AND precio = 9999.00
+categoria = 'Portátiles' AND precio = 9999.00
+```
+
+El plan exacto puede variar según la configuración, estadísticas, caché y
+costes. No fuerces el índice para obtener una captura idéntica: el objetivo es
+comprobar qué eligió realmente el planificador.
+
+### Resultado exacto de la consulta
+
+```sql
+SELECT categoria, producto_id, precio
+FROM l52_productos
+WHERE precio = 9999.00
+ORDER BY categoria;
+```
+
+| categoria | producto_id | precio |
+|---|---:|---:|
+| Accesorios | 29997 | 9999.00 |
+| Monitores | 29996 | 9999.00 |
+| Portátiles | 29995 | 9999.00 |
+
+### Cuándo resulta útil
+
+El planificador suele considerar skip scan cuando:
+
+- existen pocos valores distintos en las columnas iniciales omitidas;
+- el filtro sobre una columna posterior es muy selectivo;
+- las estadísticas están actualizadas;
+- repetir unas pocas búsquedas cuesta menos que leer toda la tabla o todo el
+  índice.
+
+Si hubiera miles de categorías, saltar por todas ellas podría ser más caro que
+un `Seq Scan` o que mantener un índice específico sobre `precio`.
+
+### Ejercicio práctico
+
+Busca todos los productos con precio entre `9998.00` y `10000.00`. Comprueba
+el número exacto de filas y observa cuántas búsquedas informa `EXPLAIN`.
+
+### Solución paso a paso
+
+1. El intervalo contiene tres precios: 9998, 9999 y 10000.
+2. Cada precio aparece en tres categorías: deben resultar nueve filas.
+3. `EXPLAIN ANALYZE` permite comprobar el plan ejecutado.
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+SELECT categoria, producto_id, precio
+FROM l52_productos
+WHERE precio BETWEEN 9998.00 AND 10000.00;
+
+SELECT count(*) AS productos_en_rango
+FROM l52_productos
+WHERE precio BETWEEN 9998.00 AND 10000.00;
+```
+
+Resultado exacto:
+
+| productos_en_rango |
+|---:|
+| 9 |
+
+Con estos datos, el plan normalmente puede mostrar un `Index Only Scan` y
+alrededor de tres búsquedas, una por categoría. Los tiempos y buffers no son
+valores reproducibles entre equipos.
+
+### Buenas prácticas
+
+- No diseñes todos los índices suponiendo que skip scan siempre aparecerá.
+- Mantén estadísticas actualizadas con `ANALYZE` o autovacuum.
+- Comprueba consultas reales con `EXPLAIN (ANALYZE, BUFFERS)`.
+- `INCLUDE (producto_id)` permite cubrir esta consulta, pero aumenta el tamaño
+  y el coste de mantenimiento del índice.
+- Si las búsquedas solo por `precio` son muy frecuentes, compara este diseño
+  con un índice dedicado `(precio)` antes de decidir.
+
+### PostgreSQL 18: novedad frente a concepto existente
+
+Los índices B-tree multicolumna son históricos. Lo nuevo en PostgreSQL 18 es
+la optimización **skip scan**, que permite aprovechar restricciones de
+columnas posteriores aunque falte una igualdad sobre una o más columnas
+iniciales. PostgreSQL 18 también muestra `Index Searches` en
+`EXPLAIN ANALYZE`, una ayuda para reconocer este comportamiento.
+
+Documentación oficial: [índices multicolumna y skip scan](https://www.postgresql.org/docs/18/indexes-multicolumn.html),
+[EXPLAIN e Index Searches](https://www.postgresql.org/docs/18/using-explain.html)
+y [notas de PostgreSQL 18](https://www.postgresql.org/docs/18/release-18.html).
+
 # Roles, permisos y seguridad
 
 Este bloque agrupa las lecciones relacionadas para estudiar el tema de
@@ -3349,7 +3511,7 @@ Orden sugerido si quieres repetir el curso desde cero:
 
 **Ventanas:** Lección 6, Lección 7, Lección 24, Lección 45, Lección 51
 
-**Rendimiento:** Lección 8, Lección 21, Lección 44
+**Rendimiento:** Lección 8, Lección 21, Lección 44, Lección 52
 
 **Seguridad:** Lección 9, Lección 22, Lección 42, Lección 46
 
