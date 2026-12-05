@@ -14,7 +14,7 @@ Edición: noviembre de 2026
 
 # Índice temático
 
-Actualización incluida: lecciones 30-52 sobre concurrencia, bloqueos,
+Actualización incluida: lecciones 30-53 sobre concurrencia, bloqueos,
 eventos, serialización, seguridad avanzada, observabilidad, mantenimiento y SQL avanzado. La
 numeración 20 no aparece en el historial disponible y no se inventa.
 
@@ -86,6 +86,8 @@ numeración 20 no aparece en el historial disponible y no se inventa.
 > [<u>Lección 44: Índices parciales y consultas cubiertas</u>](#lección-44-índices-parciales-y-consultas-cubiertas)
 >
 > [<u>Lección 52: B-tree skip scan en PostgreSQL 18</u>](#lección-52-b-tree-skip-scan-en-postgresql-18)
+>
+> [<u>Lección 53: INCLUDE, Index Only Scan y mapa de visibilidad</u>](#lección-53-include-index-only-scan-y-mapa-de-visibilidad)
 
 **Roles, permisos y seguridad**
 
@@ -2171,6 +2173,167 @@ Documentación oficial: [índices multicolumna y skip scan](https://www.postgres
 [EXPLAIN e Index Searches](https://www.postgresql.org/docs/18/using-explain.html)
 y [notas de PostgreSQL 18](https://www.postgresql.org/docs/18/release-18.html).
 
+## Lección 53 · INCLUDE, Index Only Scan y mapa de visibilidad
+
+[<u>↑ Volver al índice</u>](#índice-temático)
+
+### Objetivo
+
+Entender por qué una columna añadida con `INCLUDE` puede evitar lecturas de la
+tabla y comprobarlo con `EXPLAIN (ANALYZE, BUFFERS)`.
+
+En un índice `(sku) INCLUDE (nombre, precio)`, `sku` es la clave utilizada para
+buscar y ordenar. `nombre` y `precio` son datos auxiliares guardados en las
+hojas del índice: pueden devolverse desde allí, pero no sirven como condiciones
+de búsqueda de ese índice.
+
+### Datos mínimos reproducibles
+
+```sql
+DROP TABLE IF EXISTS l53_productos;
+
+CREATE TABLE l53_productos (
+    producto_id integer PRIMARY KEY,
+    sku text NOT NULL,
+    nombre text NOT NULL,
+    precio numeric(10,2) NOT NULL CHECK (precio > 0)
+);
+
+INSERT INTO l53_productos (producto_id, sku, nombre, precio)
+SELECT g,
+       'SKU-' || to_char(g, 'FM00000'),
+       'Producto ' || g,
+       (g / 10.0)::numeric(10,2)
+FROM generate_series(1, 50000) AS g;
+
+CREATE UNIQUE INDEX l53_sku_cubierto_idx
+ON l53_productos (sku)
+INCLUDE (nombre, precio);
+
+VACUUM (ANALYZE) l53_productos;
+```
+
+El `VACUUM` no se añade para “activar” el índice. Actualiza el mapa de
+visibilidad, donde PostgreSQL registra qué páginas contienen únicamente
+versiones de filas visibles para todas las transacciones.
+
+### Comprobar el Index Only Scan
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+SELECT sku, nombre, precio
+FROM l53_productos
+WHERE sku BETWEEN 'SKU-49991' AND 'SKU-50000';
+```
+
+Plan esperado, de forma aproximada:
+
+```text
+Index Only Scan using l53_sku_cubierto_idx on l53_productos
+  Index Cond: ((sku >= 'SKU-49991') AND (sku <= 'SKU-50000'))
+  Heap Fetches: 0
+```
+
+`Heap Fetches: 0` significa que PostgreSQL no necesitó visitar la tabla
+(*heap*) para esas filas. El índice contenía todas las columnas solicitadas y
+el mapa de visibilidad permitió confirmar su visibilidad.
+
+Los costes, tiempos y buffers exactos dependen del equipo. En una tabla muy
+pequeña el planificador también puede preferir un `Seq Scan`.
+
+### Resultado exacto
+
+```sql
+SELECT count(*) AS productos,
+       sum(precio) AS importe
+FROM l53_productos
+WHERE sku BETWEEN 'SKU-49991' AND 'SKU-50000';
+```
+
+| productos | importe |
+|---:|---:|
+| 10 | 49995.50 |
+
+### Qué ocurre después de modificar una fila
+
+```sql
+UPDATE l53_productos
+SET precio = 1.00
+WHERE sku = 'SKU-49995';
+
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+SELECT sku, nombre, precio
+FROM l53_productos
+WHERE sku BETWEEN 'SKU-49991' AND 'SKU-50000';
+```
+
+La modificación borra el indicador `all-visible` de la página afectada. El
+plan puede seguir siendo `Index Only Scan`, pero `Heap Fetches` normalmente
+será mayor que cero porque PostgreSQL debe comprobar visibilidad en la tabla.
+El número exacto no es estable.
+
+### Ejercicio práctico
+
+Restaura la posibilidad de resolver la consulta sin visitar el *heap* y
+comprueba además el nuevo importe total.
+
+### Solución paso a paso
+
+1. Ejecuta `VACUUM` para que PostgreSQL revise las páginas y pueda volver a
+   marcar como visibles las que correspondan.
+2. Repite `EXPLAIN ANALYZE` y observa `Heap Fetches`.
+3. Calcula el total: el precio `4999.50` del producto modificado pasa a `1.00`,
+   por lo que se restan `4998.50` del total anterior.
+
+```sql
+VACUUM (ANALYZE) l53_productos;
+
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+SELECT sku, nombre, precio
+FROM l53_productos
+WHERE sku BETWEEN 'SKU-49991' AND 'SKU-50000';
+
+SELECT count(*) AS productos,
+       sum(precio) AS importe
+FROM l53_productos
+WHERE sku BETWEEN 'SKU-49991' AND 'SKU-50000';
+```
+
+Resultado exacto después del `UPDATE`:
+
+| productos | importe |
+|---:|---:|
+| 10 | 44997.00 |
+
+Tras `VACUUM`, es razonable volver a ver `Heap Fetches: 0`, aunque la elección
+del plan siempre pertenece al optimizador.
+
+### Buenas prácticas
+
+- Incluye solo columnas realmente necesarias: cada columna aumenta el tamaño
+  y el coste de mantenimiento del índice.
+- Evita columnas muy anchas como carga auxiliar salvo que exista una ventaja
+  medida.
+- `INCLUDE` no convierte esas columnas en claves de búsqueda.
+- En un índice `UNIQUE`, la unicidad afecta a las claves, no a las columnas
+  incluidas.
+- Los `Index Only Scan` suelen ser más beneficiosos en tablas que cambian poco
+  y conservan muchas páginas `all-visible`.
+- Comprueba siempre el plan real; tener un índice cubriente no obliga al
+  planificador a utilizarlo.
+
+### PostgreSQL 18: novedad frente a concepto existente
+
+`INCLUDE`, los índices cubrientes, los `Index Only Scan` y el mapa de
+visibilidad ya existían antes de PostgreSQL 18. Aquí se comprueba su
+comportamiento actual en la versión 18; no deben presentarse como novedades de
+esta versión.
+
+Documentación oficial: [Index-Only Scans y covering indexes](https://www.postgresql.org/docs/18/indexes-index-only-scans.html),
+[CREATE INDEX e INCLUDE](https://www.postgresql.org/docs/18/sql-createindex.html),
+[mapa de visibilidad](https://www.postgresql.org/docs/18/storage-vm.html) y
+[VACUUM rutinario](https://www.postgresql.org/docs/18/routine-vacuuming.html).
+
 # Roles, permisos y seguridad
 
 Este bloque agrupa las lecciones relacionadas para estudiar el tema de
@@ -3511,7 +3674,7 @@ Orden sugerido si quieres repetir el curso desde cero:
 
 **Ventanas:** Lección 6, Lección 7, Lección 24, Lección 45, Lección 51
 
-**Rendimiento:** Lección 8, Lección 21, Lección 44, Lección 52
+**Rendimiento:** Lección 8, Lección 21, Lección 44, Lección 52, Lección 53
 
 **Seguridad:** Lección 9, Lección 22, Lección 42, Lección 46
 
