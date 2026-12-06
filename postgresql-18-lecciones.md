@@ -14,7 +14,7 @@ Edición: noviembre de 2026
 
 # Índice temático
 
-Actualización incluida: lecciones 30-53 sobre concurrencia, bloqueos,
+Actualización incluida: lecciones 30-54 sobre concurrencia, bloqueos,
 eventos, serialización, seguridad avanzada, observabilidad, mantenimiento y SQL avanzado. La
 numeración 20 no aparece en el historial disponible y no se inventa.
 
@@ -100,6 +100,8 @@ numeración 20 no aparece en el historial disponible y no se inventa.
 > [<u>Lección 42: Permisos futuros con ALTER DEFAULT PRIVILEGES</u>](#lección-42-permisos-futuros-con-alter-default-privileges)
 >
 > [<u>Lección 46: Privilegios por columna y SET ROLE</u>](#lección-46-privilegios-por-columna-y-set-role)
+>
+> [<u>Lección 54: Membresías de rol con INHERIT y SET</u>](#lección-54-membresías-de-rol-con-inherit-y-set)
 
 **PL/pgSQL: funciones, procedimientos y triggers**
 
@@ -2788,6 +2790,203 @@ Documentación oficial: [GRANT](https://www.postgresql.org/docs/18/sql-grant.htm
 [membresía de roles](https://www.postgresql.org/docs/18/role-membership.html)
 y [funciones de comprobación](https://www.postgresql.org/docs/18/functions-info.html).
 
+## Lección 54 · Membresías de rol con INHERIT y SET
+
+[<u>↑ Volver al índice</u>](#índice-temático)
+
+### Objetivo
+
+Separar dos ideas que suelen confundirse: **heredar automáticamente** los
+permisos de un rol y **poder activarlos expresamente** mediante `SET ROLE`.
+
+En PostgreSQL, una membresía puede tener tres opciones independientes:
+
+- `INHERIT`: sus permisos están disponibles sin cambiar de rol;
+- `SET`: el miembro puede ejecutar `SET ROLE` para convertirse temporalmente
+  en el rol concedido;
+- `ADMIN`: el miembro puede conceder o revocar esa membresía a otros roles.
+
+El ejemplo requiere una cuenta con permiso para crear roles. No asignaremos
+contraseñas porque es un laboratorio local.
+
+### Datos y roles mínimos
+
+```sql
+RESET ROLE;
+RESET SESSION AUTHORIZATION;
+
+DROP SCHEMA IF EXISTS l54_tienda CASCADE;
+DROP ROLE IF EXISTS l54_app;
+DROP ROLE IF EXISTS l54_lector;
+
+CREATE SCHEMA l54_tienda;
+
+CREATE TABLE l54_tienda.pedidos (
+    pedido_id integer PRIMARY KEY,
+    total numeric(10,2) NOT NULL CHECK (total >= 0)
+);
+
+INSERT INTO l54_tienda.pedidos VALUES
+    (101, 799.00),
+    (102, 1049.00);
+
+CREATE ROLE l54_lector NOLOGIN;
+CREATE ROLE l54_app LOGIN;
+
+REVOKE ALL ON SCHEMA l54_tienda FROM PUBLIC;
+GRANT USAGE ON SCHEMA l54_tienda TO l54_lector;
+GRANT SELECT ON l54_tienda.pedidos TO l54_lector;
+```
+
+`l54_lector` agrupa permisos. `l54_app` representa la cuenta que inicia sesión.
+
+### Conceder acceso solo al activarlo
+
+```sql
+GRANT l54_lector TO l54_app
+WITH INHERIT FALSE, SET TRUE, ADMIN FALSE;
+```
+
+Comprobamos la membresía sin provocar errores deliberadamente:
+
+```sql
+SELECT pg_has_role('l54_app', 'l54_lector', 'MEMBER') AS es_miembro,
+       pg_has_role('l54_app', 'l54_lector', 'USAGE')  AS hereda_permisos,
+       pg_has_role('l54_app', 'l54_lector', 'SET')    AS puede_activar;
+```
+
+Resultado esperado:
+
+| es_miembro | hereda_permisos | puede_activar |
+|---|---|---|
+| true | false | true |
+
+`MEMBER` confirma la relación. `USAGE = false` indica que los permisos no
+están disponibles automáticamente. `SET = true` confirma que puede activar el
+rol.
+
+### Simular la sesión de la aplicación
+
+La siguiente prueba usa `SET SESSION AUTHORIZATION`, por lo que debe ejecutarse
+como superusuario en una base de laboratorio:
+
+```sql
+SET SESSION AUTHORIZATION l54_app;
+
+SELECT current_user,
+       has_table_privilege(
+           current_user, 'l54_tienda.pedidos', 'SELECT'
+       ) AS puede_leer_directamente;
+```
+
+Resultado esperado:
+
+| current_user | puede_leer_directamente |
+|---|---|
+| l54_app | false |
+
+Ahora la aplicación activa el rol autorizado:
+
+```sql
+SET ROLE l54_lector;
+
+SELECT current_user,
+       count(*) AS pedidos,
+       sum(total) AS importe
+FROM l54_tienda.pedidos
+GROUP BY current_user;
+```
+
+Resultado esperado:
+
+| current_user | pedidos | importe |
+|---|---:|---:|
+| l54_lector | 2 | 1848.00 |
+
+Después de la prueba:
+
+```sql
+RESET ROLE;
+RESET SESSION AUTHORIZATION;
+```
+
+`RESET ROLE` vuelve al rol de inicio de esa sesión. `RESET SESSION
+AUTHORIZATION` devuelve el control a la cuenta administrativa que inició la
+prueba.
+
+### Ejercicio práctico
+
+Modifica la membresía para que `l54_app` herede la lectura automáticamente,
+pero no pueda ejecutar `SET ROLE l54_lector`. Comprueba las tres propiedades y
+lee los pedidos directamente como `l54_app`.
+
+### Solución paso a paso
+
+1. Actualiza las opciones de la membresía existente:
+
+```sql
+GRANT l54_lector TO l54_app
+WITH INHERIT TRUE, SET FALSE, ADMIN FALSE;
+```
+
+2. Comprueba el nuevo estado:
+
+```sql
+SELECT pg_has_role('l54_app', 'l54_lector', 'MEMBER') AS es_miembro,
+       pg_has_role('l54_app', 'l54_lector', 'USAGE')  AS hereda_permisos,
+       pg_has_role('l54_app', 'l54_lector', 'SET')    AS puede_activar;
+```
+
+Resultado esperado:
+
+| es_miembro | hereda_permisos | puede_activar |
+|---|---|---|
+| true | true | false |
+
+3. Simula la cuenta y consulta sin `SET ROLE`:
+
+```sql
+SET SESSION AUTHORIZATION l54_app;
+
+SELECT count(*) AS pedidos,
+       sum(total) AS importe
+FROM l54_tienda.pedidos;
+
+RESET SESSION AUTHORIZATION;
+```
+
+Resultado esperado:
+
+| pedidos | importe |
+|---:|---:|
+| 2 | 1848.00 |
+
+No pruebes `SET ROLE l54_lector` dentro del mismo script: con `SET FALSE`
+produciría correctamente un error de permiso.
+
+### Buenas prácticas
+
+- Concede permisos a roles `NOLOGIN` y membresías a las cuentas `LOGIN`.
+- Usa `INHERIT FALSE, SET TRUE` para privilegios administrativos que deban
+  activarse conscientemente y durante el menor tiempo posible.
+- Usa `ADMIN FALSE` salvo que el usuario deba gestionar miembros.
+- Comprueba membresías con `pg_has_role()` o con `\drg` en `psql`.
+- Ejecuta `RESET ROLE` al terminar una tarea privilegiada.
+- No uses `SET SESSION AUTHORIZATION` en la aplicación: aquí solo sirve para
+  simular otra identidad durante la prueba administrativa.
+
+### PostgreSQL 18: novedad frente a concepto existente
+
+Las membresías y `SET ROLE` ya existían antes de PostgreSQL 18. Las opciones
+por membresía `INHERIT`, `SET` y `ADMIN` tampoco son novedades de la versión
+18; esta lección verifica su sintaxis y comportamiento actuales en PostgreSQL
+18.
+
+Documentación oficial: [GRANT y opciones de membresía](https://www.postgresql.org/docs/18/sql-grant.html),
+[membresía de roles](https://www.postgresql.org/docs/18/role-membership.html),
+[SET ROLE](https://www.postgresql.org/docs/18/sql-set-role.html) y
+[pg_has_role()](https://www.postgresql.org/docs/18/functions-info.html).
+
 # PL/pgSQL: funciones, procedimientos y triggers
 
 Este bloque agrupa las lecciones relacionadas para estudiar el tema de
@@ -3676,7 +3875,7 @@ Orden sugerido si quieres repetir el curso desde cero:
 
 **Rendimiento:** Lección 8, Lección 21, Lección 44, Lección 52, Lección 53
 
-**Seguridad:** Lección 9, Lección 22, Lección 42, Lección 46
+**Seguridad:** Lección 9, Lección 22, Lección 42, Lección 46, Lección 54
 
 **PL/pgSQL:** Lección 10, Lección 11, Lección 12, Lección 43, Lección 49
 
