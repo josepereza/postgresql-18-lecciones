@@ -14,7 +14,7 @@ Edición: noviembre de 2026
 
 # Índice temático
 
-Actualización incluida: lecciones 30-54 sobre concurrencia, bloqueos,
+Actualización incluida: lecciones 30-55 sobre concurrencia, bloqueos,
 eventos, serialización, seguridad avanzada, observabilidad, mantenimiento y SQL avanzado. La
 numeración 20 no aparece en el historial disponible y no se inventa.
 
@@ -117,6 +117,8 @@ numeración 20 no aparece en el historial disponible y no se inventa.
 > transición</u>](#lección-43-triggers-por-sentencia-con-tablas-de-transición)
 >
 > [<u>Lección 49: Operaciones atómicas con GET DIAGNOSTICS y EXCEPTION</u>](#lección-49-operaciones-atómicas-con-get-diagnostics-y-exception)
+>
+> [<u>Lección 55: Funciones tabulares con RETURNS TABLE y RETURN QUERY</u>](#lección-55-funciones-tabulares-con-returns-table-y-return-query)
 
 **Funciones y modelado específicos de PostgreSQL 18**
 
@@ -3522,6 +3524,186 @@ Documentación oficial: [estado de una sentencia y GET DIAGNOSTICS](https://www.
 [RAISE](https://www.postgresql.org/docs/18/plpgsql-errors-and-messages.html)
 y [transacciones en PL/pgSQL](https://www.postgresql.org/docs/18/plpgsql-transactions.html).
 
+## Lección 55 · Funciones tabulares con RETURNS TABLE y RETURN QUERY
+
+[<u>↑ Volver al índice</u>](#índice-temático)
+
+### Objetivo
+
+Crear una función PL/pgSQL que devuelva varias filas y varias columnas. A
+diferencia de una función escalar, que devuelve un solo valor, podremos usarla
+en `FROM` como si fuera una tabla.
+
+`RETURNS TABLE` define los nombres y tipos de las columnas de salida.
+`RETURN QUERY` ejecuta una consulta y añade todas sus filas al resultado de la
+función.
+
+### Datos mínimos reproducibles
+
+```sql
+DROP FUNCTION IF EXISTS l55_resumen_clientes(numeric);
+DROP TABLE IF EXISTS l55_pedidos;
+DROP TABLE IF EXISTS l55_clientes;
+
+CREATE TABLE l55_clientes (
+    cliente_id integer PRIMARY KEY,
+    nombre text NOT NULL
+);
+
+CREATE TABLE l55_pedidos (
+    pedido_id integer PRIMARY KEY,
+    cliente_id integer NOT NULL REFERENCES l55_clientes,
+    total numeric(10,2) NOT NULL CHECK (total >= 0)
+);
+
+INSERT INTO l55_clientes VALUES
+    (1, 'Ana'),
+    (2, 'Bruno'),
+    (3, 'Carla');
+
+INSERT INTO l55_pedidos VALUES
+    (101, 1, 500.00),
+    (102, 1, 250.00),
+    (103, 2, 1200.00);
+```
+
+Carla no tiene pedidos. El `LEFT JOIN` de la función permitirá conservarla en
+el informe cuando el mínimo solicitado sea cero.
+
+### Crear la función tabular
+
+```sql
+CREATE OR REPLACE FUNCTION l55_resumen_clientes(
+    p_minimo numeric DEFAULT 0
+)
+RETURNS TABLE (
+    cliente_id integer,
+    cliente text,
+    numero_pedidos bigint,
+    total_comprado numeric(12,2)
+)
+LANGUAGE plpgsql
+STABLE
+AS $$
+BEGIN
+    IF p_minimo < 0 THEN
+        RAISE EXCEPTION 'El mínimo no puede ser negativo';
+    END IF;
+
+    RETURN QUERY
+    SELECT c.cliente_id,
+           c.nombre,
+           count(p.pedido_id),
+           coalesce(sum(p.total), 0)::numeric(12,2)
+    FROM l55_clientes AS c
+    LEFT JOIN l55_pedidos AS p
+           ON p.cliente_id = c.cliente_id
+    GROUP BY c.cliente_id, c.nombre
+    HAVING coalesce(sum(p.total), 0) >= p_minimo
+    ORDER BY coalesce(sum(p.total), 0) DESC,
+             c.cliente_id;
+END;
+$$;
+```
+
+Usamos alias y nombres cualificados como `c.cliente_id`. Las columnas
+declaradas en `RETURNS TABLE` también son variables de salida dentro de
+PL/pgSQL; cualificar las columnas de las tablas evita ambigüedades.
+
+`STABLE` informa al planificador de que la función consulta datos, pero no los
+modifica, y que mantiene un resultado estable dentro de la misma sentencia.
+
+### Ejecutar la función
+
+```sql
+SELECT *
+FROM l55_resumen_clientes();
+```
+
+Resultado esperado:
+
+| cliente_id | cliente | numero_pedidos | total_comprado |
+|---:|---|---:|---:|
+| 2 | Bruno | 1 | 1200.00 |
+| 1 | Ana | 2 | 750.00 |
+| 3 | Carla | 0 | 0.00 |
+
+Como `p_minimo` tiene valor predeterminado `0`, se puede omitir el argumento.
+La función devuelve filas, por eso se llama en `FROM` y se escribe `SELECT *`.
+
+### Ejercicio práctico
+
+Obtén únicamente los clientes que hayan comprado al menos `700.00`. Después,
+usa la función dentro de otra consulta para quedarte con quienes tengan más de
+un pedido.
+
+### Solución paso a paso
+
+1. Pasa `700.00` al parámetro:
+
+```sql
+SELECT *
+FROM l55_resumen_clientes(700.00);
+```
+
+Resultado esperado:
+
+| cliente_id | cliente | numero_pedidos | total_comprado |
+|---:|---|---:|---:|
+| 2 | Bruno | 1 | 1200.00 |
+| 1 | Ana | 2 | 750.00 |
+
+2. Trata el resultado como una tabla y añade otro filtro:
+
+```sql
+SELECT cliente, numero_pedidos, total_comprado
+FROM l55_resumen_clientes(700.00)
+WHERE numero_pedidos > 1;
+```
+
+Resultado esperado:
+
+| cliente | numero_pedidos | total_comprado |
+|---|---:|---:|
+| Ana | 2 | 750.00 |
+
+3. La validación PL/pgSQL rechaza importes negativos:
+
+```sql
+SELECT *
+FROM l55_resumen_clientes(-1);
+```
+
+Resultado esperado:
+
+```text
+ERROR: El mínimo no puede ser negativo
+```
+
+### Buenas prácticas
+
+- Usa `RETURNS TABLE` cuando los nombres y tipos de salida sean conocidos.
+- Cualifica las columnas de las tablas para evitar conflictos con parámetros y
+  columnas de salida.
+- Declara `STABLE` solo si la función no modifica datos y cumple esa promesa.
+- Para una consulta sin validaciones ni lógica procedural, una función
+  `LANGUAGE SQL` puede ser más sencilla.
+- `RETURN QUERY` añade filas al resultado; no termina inmediatamente la
+  función. El código posterior todavía se ejecutaría.
+- Evita construir SQL dinámico cuando una consulta con parámetros sea
+  suficiente.
+
+### PostgreSQL 18: novedad frente a concepto existente
+
+`RETURNS TABLE`, las funciones que devuelven conjuntos y `RETURN QUERY` son
+anteriores a PostgreSQL 18. Esta lección verifica su sintaxis y comportamiento
+actuales en PostgreSQL 18; no son novedades de esta versión.
+
+Documentación oficial: [visión general de PL/pgSQL](https://www.postgresql.org/docs/18/plpgsql-overview.html),
+[declaraciones y RETURNS TABLE](https://www.postgresql.org/docs/18/plpgsql-declarations.html),
+[RETURN QUERY](https://www.postgresql.org/docs/18/plpgsql-control-structures.html)
+y [CREATE FUNCTION](https://www.postgresql.org/docs/18/sql-createfunction.html).
+
 # Funciones y modelado específicos de PostgreSQL 18
 
 Este bloque agrupa las lecciones relacionadas para estudiar el tema de
@@ -3877,7 +4059,7 @@ Orden sugerido si quieres repetir el curso desde cero:
 
 **Seguridad:** Lección 9, Lección 22, Lección 42, Lección 46, Lección 54
 
-**PL/pgSQL:** Lección 10, Lección 11, Lección 12, Lección 43, Lección 49
+**PL/pgSQL:** Lección 10, Lección 11, Lección 12, Lección 43, Lección 49, Lección 55
 
 **Administración:** Lección 1, Lección 13, Lección 14, Lección 15,
 Lección 23, Lección 48
