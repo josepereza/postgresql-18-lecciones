@@ -14,7 +14,7 @@ Edición: noviembre de 2026
 
 # Índice temático
 
-Actualización incluida: lecciones 30-55 sobre concurrencia, bloqueos,
+Actualización incluida: lecciones 30-56 sobre concurrencia, bloqueos,
 eventos, serialización, seguridad avanzada, observabilidad, mantenimiento y SQL avanzado. La
 numeración 20 no aparece en el historial disponible y no se inventa.
 
@@ -119,6 +119,8 @@ numeración 20 no aparece en el historial disponible y no se inventa.
 > [<u>Lección 49: Operaciones atómicas con GET DIAGNOSTICS y EXCEPTION</u>](#lección-49-operaciones-atómicas-con-get-diagnostics-y-exception)
 >
 > [<u>Lección 55: Funciones tabulares con RETURNS TABLE y RETURN QUERY</u>](#lección-55-funciones-tabulares-con-returns-table-y-return-query)
+>
+> [<u>Lección 56: Procedimientos por lotes con COMMIT AND CHAIN</u>](#lección-56-procedimientos-por-lotes-con-commit-and-chain)
 
 **Funciones y modelado específicos de PostgreSQL 18**
 
@@ -3704,6 +3706,221 @@ Documentación oficial: [visión general de PL/pgSQL](https://www.postgresql.org
 [RETURN QUERY](https://www.postgresql.org/docs/18/plpgsql-control-structures.html)
 y [CREATE FUNCTION](https://www.postgresql.org/docs/18/sql-createfunction.html).
 
+## Lección 56 · Procedimientos por lotes con COMMIT AND CHAIN
+
+[<u>↑ Volver al índice</u>](#índice-temático)
+
+### Objetivo
+
+Procesar pedidos en lotes y confirmar cada lote por separado desde un
+procedimiento PL/pgSQL.
+
+Una función se ejecuta dentro de la transacción de la consulta que la llama y
+no puede hacer `COMMIT`. Un procedimiento invocado con `CALL` puede controlar
+transacciones en determinados contextos. `COMMIT AND CHAIN` confirma el lote
+actual e inicia inmediatamente otra transacción conservando sus
+características.
+
+### Datos mínimos reproducibles
+
+```sql
+DROP PROCEDURE IF EXISTS l56_procesar_pedidos(integer);
+DROP TABLE IF EXISTS l56_historial_lotes;
+DROP TABLE IF EXISTS l56_pedidos;
+
+CREATE TABLE l56_pedidos (
+    pedido_id integer PRIMARY KEY,
+    estado text NOT NULL CHECK (estado IN ('pendiente', 'procesado'))
+);
+
+CREATE TABLE l56_historial_lotes (
+    lote_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    filas_procesadas integer NOT NULL CHECK (filas_procesadas > 0)
+);
+
+INSERT INTO l56_pedidos VALUES
+    (101, 'pendiente'),
+    (102, 'pendiente'),
+    (103, 'pendiente'),
+    (104, 'pendiente'),
+    (105, 'pendiente');
+```
+
+### Crear el procedimiento
+
+```sql
+CREATE OR REPLACE PROCEDURE l56_procesar_pedidos(
+    p_tamano_lote integer
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_filas integer;
+BEGIN
+    IF p_tamano_lote <= 0 THEN
+        RAISE EXCEPTION 'El tamaño del lote debe ser positivo';
+    END IF;
+
+    LOOP
+        WITH seleccion AS (
+            SELECT pedido_id
+            FROM l56_pedidos
+            WHERE estado = 'pendiente'
+            ORDER BY pedido_id
+            LIMIT p_tamano_lote
+            FOR UPDATE
+        )
+        UPDATE l56_pedidos AS p
+        SET estado = 'procesado'
+        FROM seleccion AS s
+        WHERE p.pedido_id = s.pedido_id;
+
+        GET DIAGNOSTICS v_filas = ROW_COUNT;
+
+        EXIT WHEN v_filas = 0;
+
+        INSERT INTO l56_historial_lotes (filas_procesadas)
+        VALUES (v_filas);
+
+        COMMIT AND CHAIN;
+    END LOOP;
+END;
+$$;
+```
+
+En cada vuelta:
+
+1. la CTE selecciona como máximo `p_tamano_lote` pedidos pendientes;
+2. el `UPDATE` procesa únicamente ese grupo;
+3. `GET DIAGNOSTICS` obtiene cuántas filas fueron modificadas;
+4. se registra el tamaño del lote;
+5. `COMMIT AND CHAIN` confirma los cambios y abre la siguiente transacción.
+
+### Ejecutar correctamente
+
+Ejecuta `CALL` como sentencia independiente, con el autocommit normal de
+`psql`. No lo encierres entre `BEGIN` y `COMMIT`:
+
+```sql
+CALL l56_procesar_pedidos(2);
+```
+
+Comprueba los pedidos:
+
+```sql
+SELECT pedido_id, estado
+FROM l56_pedidos
+ORDER BY pedido_id;
+```
+
+Resultado esperado:
+
+| pedido_id | estado |
+|---:|---|
+| 101 | procesado |
+| 102 | procesado |
+| 103 | procesado |
+| 104 | procesado |
+| 105 | procesado |
+
+El historial muestra dos lotes de dos filas y uno de una:
+
+```sql
+SELECT lote_id, filas_procesadas
+FROM l56_historial_lotes
+ORDER BY lote_id;
+```
+
+| lote_id | filas_procesadas |
+|---:|---:|
+| 1 | 2 |
+| 2 | 2 |
+| 3 | 1 |
+
+### Ejercicio práctico
+
+Añade tres pedidos nuevos y procésalos en un lote de tamaño `3`. Comprueba el
+número total de pedidos procesados y el nuevo registro del historial.
+
+### Solución paso a paso
+
+1. Inserta los pedidos pendientes:
+
+```sql
+INSERT INTO l56_pedidos VALUES
+    (106, 'pendiente'),
+    (107, 'pendiente'),
+    (108, 'pendiente');
+```
+
+2. Invoca el procedimiento como sentencia independiente:
+
+```sql
+CALL l56_procesar_pedidos(3);
+```
+
+3. Comprueba el estado y el historial:
+
+```sql
+SELECT estado, count(*) AS pedidos
+FROM l56_pedidos
+GROUP BY estado;
+
+SELECT lote_id, filas_procesadas
+FROM l56_historial_lotes
+ORDER BY lote_id;
+```
+
+Resultados esperados:
+
+| estado | pedidos |
+|---|---:|
+| procesado | 8 |
+
+| lote_id | filas_procesadas |
+|---:|---:|
+| 1 | 2 |
+| 2 | 2 |
+| 3 | 1 |
+| 4 | 3 |
+
+### Restricción importante
+
+Esto no funciona:
+
+```sql
+BEGIN;
+CALL l56_procesar_pedidos(2);
+ROLLBACK;
+```
+
+Si `CALL` se ejecuta dentro de un bloque de transacción explícito, el
+procedimiento no puede ejecutar `COMMIT` ni `ROLLBACK`. Además, los lotes ya
+confirmados no se deshacen si un lote posterior falla.
+
+### Buenas prácticas
+
+- Usa control transaccional interno solo cuando necesites confirmaciones por
+  lotes; para una operación atómica normal, deja que la aplicación gestione la
+  transacción.
+- Haz que cada lote pueda repetirse con seguridad o registra el progreso.
+- No ejecutes este `CALL` dentro de `BEGIN ... COMMIT`.
+- Un procedimiento `SECURITY DEFINER` no puede controlar transacciones.
+- Tampoco puede hacerlo un procedimiento definido con una cláusula `SET`.
+- Mantén los lotes suficientemente pequeños para reducir bloqueos, pero no tan
+  pequeños que el coste de confirmar cada uno domine el trabajo.
+
+### PostgreSQL 18: novedad frente a concepto existente
+
+Los procedimientos, `CALL` y el control de transacciones desde procedimientos
+son anteriores a PostgreSQL 18. `COMMIT AND CHAIN` tampoco es una novedad de
+esta versión. La lección verifica sus reglas actuales en PostgreSQL 18.
+
+Documentación oficial: [gestión de transacciones en PL/pgSQL](https://www.postgresql.org/docs/18/plpgsql-transactions.html),
+[CALL](https://www.postgresql.org/docs/18/sql-call.html),
+[CREATE PROCEDURE](https://www.postgresql.org/docs/18/sql-createprocedure.html)
+y [procedimientos definidos por el usuario](https://www.postgresql.org/docs/18/xproc.html).
+
 # Funciones y modelado específicos de PostgreSQL 18
 
 Este bloque agrupa las lecciones relacionadas para estudiar el tema de
@@ -4059,7 +4276,7 @@ Orden sugerido si quieres repetir el curso desde cero:
 
 **Seguridad:** Lección 9, Lección 22, Lección 42, Lección 46, Lección 54
 
-**PL/pgSQL:** Lección 10, Lección 11, Lección 12, Lección 43, Lección 49, Lección 55
+**PL/pgSQL:** Lección 10, Lección 11, Lección 12, Lección 43, Lección 49, Lección 55, Lección 56
 
 **Administración:** Lección 1, Lección 13, Lección 14, Lección 15,
 Lección 23, Lección 48
