@@ -14,7 +14,7 @@ Edición: noviembre de 2026
 
 # Índice temático
 
-Actualización incluida: lecciones 30-56 sobre concurrencia, bloqueos,
+Actualización incluida: lecciones 30-57 sobre concurrencia, bloqueos,
 eventos, serialización, seguridad avanzada, observabilidad, mantenimiento y SQL avanzado. La
 numeración 20 no aparece en el historial disponible y no se inventa.
 
@@ -121,6 +121,8 @@ numeración 20 no aparece en el historial disponible y no se inventa.
 > [<u>Lección 55: Funciones tabulares con RETURNS TABLE y RETURN QUERY</u>](#lección-55--funciones-tabulares-con-returns-table-y-return-query)
 >
 > [<u>Lección 56: Procedimientos por lotes con COMMIT AND CHAIN</u>](#lección-56--procedimientos-por-lotes-con-commit-and-chain)
+>
+> [<u>Lección 57: Auditoría con TG_OP, OLD, NEW y WHEN</u>](#lección-57--auditoría-con-tg_op-old-new-y-when)
 
 **Funciones y modelado específicos de PostgreSQL 18**
 
@@ -3921,6 +3923,218 @@ Documentación oficial: [gestión de transacciones en PL/pgSQL](https://www.post
 [CREATE PROCEDURE](https://www.postgresql.org/docs/18/sql-createprocedure.html)
 y [procedimientos definidos por el usuario](https://www.postgresql.org/docs/18/xproc.html).
 
+## Lección 57 · Auditoría con TG_OP, OLD, NEW y WHEN
+
+[<u>↑ Volver al índice</u>](#índice-temático)
+
+### Objetivo
+
+Registrar automáticamente las altas, cambios relevantes y eliminaciones del
+catálogo de productos. Usaremos una sola función de trigger para distinguir:
+
+- `TG_OP = 'INSERT'`, con la fila nueva en `NEW`;
+- `TG_OP = 'UPDATE'`, con las versiones anterior y nueva;
+- `TG_OP = 'DELETE'`, con la fila eliminada en `OLD`.
+
+Además, el trigger de actualización solo auditará cambios reales de `precio` o
+`stock`; modificar únicamente el nombre no creará ruido en el historial.
+
+### Datos mínimos reproducibles
+
+```sql
+DROP TABLE IF EXISTS l57_auditoria_productos;
+DROP TABLE IF EXISTS l57_productos;
+
+CREATE TABLE l57_productos (
+    producto_id integer PRIMARY KEY,
+    nombre text NOT NULL,
+    precio numeric(10,2) NOT NULL CHECK (precio >= 0),
+    stock integer NOT NULL CHECK (stock >= 0)
+);
+
+CREATE TABLE l57_auditoria_productos (
+    auditoria_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    operacion text NOT NULL,
+    producto_id integer NOT NULL,
+    antes jsonb,
+    despues jsonb
+);
+```
+
+Guardamos las imágenes completas de la fila como `jsonb`. Así, la tabla de
+auditoría no tiene que repetir todas las columnas del catálogo.
+
+### Función de auditoría
+
+```sql
+CREATE OR REPLACE FUNCTION l57_auditar_producto()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        INSERT INTO l57_auditoria_productos (
+            operacion, producto_id, antes, despues
+        )
+        VALUES (
+            TG_OP, NEW.producto_id, NULL, to_jsonb(NEW)
+        );
+
+    ELSIF TG_OP = 'UPDATE' THEN
+        INSERT INTO l57_auditoria_productos (
+            operacion, producto_id, antes, despues
+        )
+        VALUES (
+            TG_OP, NEW.producto_id,
+            to_jsonb(OLD), to_jsonb(NEW)
+        );
+
+    ELSIF TG_OP = 'DELETE' THEN
+        INSERT INTO l57_auditoria_productos (
+            operacion, producto_id, antes, despues
+        )
+        VALUES (
+            TG_OP, OLD.producto_id, to_jsonb(OLD), NULL
+        );
+    END IF;
+
+    RETURN NULL;
+END;
+$$;
+```
+
+Es un trigger `AFTER`: la operación principal ya se realizó y PostgreSQL
+ignora el valor devuelto por la función. `RETURN NULL` es apropiado aquí.
+
+### Crear los triggers
+
+```sql
+CREATE TRIGGER l57_auditar_insert_delete
+AFTER INSERT OR DELETE ON l57_productos
+FOR EACH ROW
+EXECUTE FUNCTION l57_auditar_producto();
+
+CREATE TRIGGER l57_auditar_precio_stock
+AFTER UPDATE OF precio, stock ON l57_productos
+FOR EACH ROW
+WHEN (
+    OLD.precio IS DISTINCT FROM NEW.precio
+    OR OLD.stock IS DISTINCT FROM NEW.stock
+)
+EXECUTE FUNCTION l57_auditar_producto();
+```
+
+`UPDATE OF precio, stock` exige que alguna de esas columnas aparezca en el
+`SET`. La condición `WHEN` comprueba además que su valor haya cambiado
+realmente. `IS DISTINCT FROM` también compara correctamente valores nulos.
+
+### Prueba completa
+
+```sql
+INSERT INTO l57_productos
+VALUES (1, 'Portátil', 999.00, 10);
+
+UPDATE l57_productos
+SET precio = 899.00,
+    stock = 8
+WHERE producto_id = 1;
+
+UPDATE l57_productos
+SET nombre = 'Portátil Pro'
+WHERE producto_id = 1;
+
+UPDATE l57_productos
+SET stock = stock
+WHERE producto_id = 1;
+
+DELETE FROM l57_productos
+WHERE producto_id = 1;
+```
+
+Las dos actualizaciones intermedias no generan auditoría: la primera solo
+cambia `nombre`; la segunda menciona `stock`, pero conserva el mismo valor.
+
+### Resultado esperado
+
+```sql
+SELECT auditoria_id,
+       operacion,
+       producto_id,
+       antes ->> 'precio' AS precio_antes,
+       despues ->> 'precio' AS precio_despues,
+       antes ->> 'stock' AS stock_antes,
+       despues ->> 'stock' AS stock_despues
+FROM l57_auditoria_productos
+ORDER BY auditoria_id;
+```
+
+| auditoria_id | operacion | producto_id | precio_antes | precio_despues | stock_antes | stock_despues |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | INSERT | 1 | NULL | 999.00 | NULL | 10 |
+| 2 | UPDATE | 1 | 999.00 | 899.00 | 10 | 8 |
+| 3 | DELETE | 1 | 899.00 | NULL | 8 | NULL |
+
+### Ejercicio práctico
+
+Inserta un monitor, cambia únicamente su nombre y después reduce su stock de 5
+a 4. Comprueba cuántas entradas de auditoría se crean para el producto.
+
+### Solución paso a paso
+
+```sql
+INSERT INTO l57_productos
+VALUES (2, 'Monitor', 249.00, 5);
+
+UPDATE l57_productos
+SET nombre = 'Monitor 27 pulgadas'
+WHERE producto_id = 2;
+
+UPDATE l57_productos
+SET stock = 4
+WHERE producto_id = 2;
+
+SELECT operacion,
+       antes ->> 'stock' AS stock_antes,
+       despues ->> 'stock' AS stock_despues
+FROM l57_auditoria_productos
+WHERE producto_id = 2
+ORDER BY auditoria_id;
+```
+
+Resultado esperado:
+
+| operacion | stock_antes | stock_despues |
+|---|---:|---:|
+| INSERT | NULL | 5 |
+| UPDATE | 5 | 4 |
+
+Se crean dos entradas, no tres: el cambio de `nombre` no cumple el evento
+`UPDATE OF precio, stock`.
+
+### Buenas prácticas
+
+- Protege la tabla de auditoría para que la aplicación pueda insertar mediante
+  el trigger, pero no borrar o modificar el historial directamente.
+- Añade fecha, usuario y un identificador de petición cuando necesites
+  trazabilidad operativa completa.
+- Define una política de conservación o particionamiento para historiales
+  grandes.
+- Usa `WHEN` para evitar llamadas innecesarias a la función.
+- Recuerda que `UPDATE OF columna` comprueba que la columna aparezca en `SET`;
+  no garantiza que el valor sea diferente. Por eso añadimos `WHEN`.
+- La auditoría forma parte de la misma transacción: si la operación principal
+  se revierte, su entrada de auditoría también se revierte.
+
+### PostgreSQL 18: novedad frente a concepto existente
+
+`TG_OP`, `OLD`, `NEW`, los triggers por columna y la cláusula `WHEN` son
+anteriores a PostgreSQL 18. Esta lección verifica su comportamiento actual en
+PostgreSQL 18; no son novedades de esta versión.
+
+Documentación oficial: [funciones de trigger PL/pgSQL](https://www.postgresql.org/docs/18/plpgsql-trigger.html),
+[CREATE TRIGGER](https://www.postgresql.org/docs/18/sql-createtrigger.html) y
+[comportamiento de los triggers](https://www.postgresql.org/docs/18/trigger-definition.html).
+
 # Funciones y modelado específicos de PostgreSQL 18
 
 Este bloque agrupa las lecciones relacionadas para estudiar el tema de
@@ -4276,7 +4490,7 @@ Orden sugerido si quieres repetir el curso desde cero:
 
 **Seguridad:** Lección 9, Lección 22, Lección 42, Lección 46, Lección 54
 
-**PL/pgSQL:** Lección 10, Lección 11, Lección 12, Lección 43, Lección 49, Lección 55, Lección 56
+**PL/pgSQL:** Lección 10, Lección 11, Lección 12, Lección 43, Lección 49, Lección 55, Lección 56, Lección 57
 
 **Administración:** Lección 1, Lección 13, Lección 14, Lección 15,
 Lección 23, Lección 48
