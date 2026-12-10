@@ -21,160 +21,160 @@ numeración 20 no aparece en el historial disponible y no se inventa.
 **Arquitectura, administración y monitorización**
 
 > [<u>Lección 1: Arquitectura y rendimiento: entrada/salida asíncrona
-> (AIO)</u>](#lección-1-arquitectura-y-rendimiento-entradasalida-asíncrona-aio)
+> (AIO)</u>](#lección-1--arquitectura-y-rendimiento-entradasalida-asíncrona-aio)
 >
 > [<u>Lección 13: Monitorización con
-> pg_stat_activity</u>](#lección-13-monitorización-con-pg_stat_activity)
+> pg_stat_activity</u>](#lección-13--monitorización-con-pg_stat_activity)
 >
 > [<u>Lección 14: MVCC, VACUUM y
-> ANALYZE</u>](#lección-14-mvcc-vacuum-y-analyze)
+> ANALYZE</u>](#lección-14--mvcc-vacuum-y-analyze)
 >
 > [<u>Lección 15: Transacciones, SAVEPOINT y RETURNING
-> old/new</u>](#lección-15-transacciones-savepoint-y-returning-oldnew)
+> old/new</u>](#lección-15--transacciones-savepoint-y-returning-oldnew)
 >
 > [<u>Lección 23: Particionamiento por fecha y partition
-> pruning</u>](#lección-23-particionamiento-por-fecha-y-partition-pruning)
+> pruning</u>](#lección-23--particionamiento-por-fecha-y-partition-pruning)
 >
-> [<u>Lección 48: Monitorizar tuplas muertas y comprobar VACUUM</u>](#lección-48-monitorizar-tuplas-muertas-y-comprobar-vacuum)
+> [<u>Lección 48: Monitorizar tuplas muertas y comprobar VACUUM</u>](#lección-48--monitorizar-tuplas-muertas-y-comprobar-vacuum)
 
 **Consultas SQL, JOIN, subconsultas y CTE**
 
 > [<u>Lección 2: INNER JOIN y relaciones entre
-> tablas</u>](#lección-2-inner-join-y-relaciones-entre-tablas)
+> tablas</u>](#lección-2--inner-join-y-relaciones-entre-tablas)
 >
 > [<u>Lección 3: LEFT JOIN, NULL y
-> COALESCE</u>](#lección-3-left-join-null-y-coalesce)
+> COALESCE</u>](#lección-3--left-join-null-y-coalesce)
 >
 > [<u>Lección 4: Subconsultas correlacionadas con
-> EXISTS</u>](#lección-4-subconsultas-correlacionadas-con-exists)
+> EXISTS</u>](#lección-4--subconsultas-correlacionadas-con-exists)
 >
 > [<u>Lección 5: CTE con WITH para dividir consultas
-> complejas</u>](#lección-5-cte-con-with-para-dividir-consultas-complejas)
+> complejas</u>](#lección-5--cte-con-with-para-dividir-consultas-complejas)
 >
 > [<u>Lección 29: CTE recursiva para
-> jerarquías</u>](#lección-29-cte-recursiva-para-jerarquías)
+> jerarquías</u>](#lección-29--cte-recursiva-para-jerarquías)
 >
-> [<u>Lección 41: Sincronizar inventario con MERGE ... RETURNING</u>](#lección-41-sincronizar-inventario-con-merge--returning)
+> [<u>Lección 41: Sincronizar inventario con MERGE ... RETURNING</u>](#lección-41--sincronizar-inventario-con-merge--returning)
 >
-> [<u>Lección 47: LEFT JOIN LATERAL para el mejor detalle por pedido</u>](#lección-47-left-join-lateral-para-el-mejor-detalle-por-pedido)
+> [<u>Lección 47: LEFT JOIN LATERAL para el mejor detalle por pedido</u>](#lección-47--left-join-lateral-para-el-mejor-detalle-por-pedido)
 >
-> [<u>Lección 50: Informes con GROUPING SETS y subtotales</u>](#lección-50-informes-con-grouping-sets-y-subtotales)
+> [<u>Lección 50: Informes con GROUPING SETS y subtotales</u>](#lección-50--informes-con-grouping-sets-y-subtotales)
 
 **Funciones de ventana**
 
 > [<u>Lección 6: ROW_NUMBER(), RANK() y PARTITION
-> BY</u>](#lección-6-row_number-rank-y-partition-by)
+> BY</u>](#lección-6--row_number-rank-y-partition-by)
 >
 > [<u>Lección 7: Marcos ROWS y
-> acumulados</u>](#lección-7-marcos-rows-y-acumulados)
+> acumulados</u>](#lección-7--marcos-rows-y-acumulados)
 >
 > [<u>Lección 24: Marcos GROUPS y
-> EXCLUDE</u>](#lección-24-marcos-groups-y-exclude)
+> EXCLUDE</u>](#lección-24--marcos-groups-y-exclude)
 >
-> [<u>Lección 45: Ventanas móviles por tiempo con RANGE</u>](#lección-45-ventanas-móviles-por-tiempo-con-range)
+> [<u>Lección 45: Ventanas móviles por tiempo con RANGE</u>](#lección-45--ventanas-móviles-por-tiempo-con-range)
 >
-> [<u>Lección 51: LAST_VALUE y el marco completo de la partición</u>](#lección-51-last_value-y-el-marco-completo-de-la-partición)
+> [<u>Lección 51: LAST_VALUE y el marco completo de la partición</u>](#lección-51--last_value-y-el-marco-completo-de-la-partición)
 
 **Índices, EXPLAIN y rendimiento**
 
 > [<u>Lección 8: Índices B-tree y lectura básica de
-> EXPLAIN</u>](#lección-8-índices-b-tree-y-lectura-básica-de-explain)
+> EXPLAIN</u>](#lección-8--índices-b-tree-y-lectura-básica-de-explain)
 >
 > [<u>Lección 21: EXPLAIN ANALYZE: estimado vs
-> real</u>](#lección-21-explain-analyze-estimado-vs-real)
+> real</u>](#lección-21--explain-analyze-estimado-vs-real)
 >
-> [<u>Lección 44: Índices parciales y consultas cubiertas</u>](#lección-44-índices-parciales-y-consultas-cubiertas)
+> [<u>Lección 44: Índices parciales y consultas cubiertas</u>](#lección-44--índices-parciales-y-consultas-cubiertas)
 >
-> [<u>Lección 52: B-tree skip scan en PostgreSQL 18</u>](#lección-52-b-tree-skip-scan-en-postgresql-18)
+> [<u>Lección 52: B-tree skip scan en PostgreSQL 18</u>](#lección-52--b-tree-skip-scan-en-postgresql-18)
 >
-> [<u>Lección 53: INCLUDE, Index Only Scan y mapa de visibilidad</u>](#lección-53-include-index-only-scan-y-mapa-de-visibilidad)
+> [<u>Lección 53: INCLUDE, Index Only Scan y mapa de visibilidad</u>](#lección-53--include-index-only-scan-y-mapa-de-visibilidad)
 
 **Roles, permisos y seguridad**
 
 > [<u>Lección 9: Roles, permisos y mínimo
-> privilegio</u>](#lección-9-roles-permisos-y-mínimo-privilegio)
+> privilegio</u>](#lección-9--roles-permisos-y-mínimo-privilegio)
 >
 > [<u>Lección 22: Row-Level Security (RLS) en un
-> SaaS</u>](#lección-22-row-level-security-rls-en-un-saas)
+> SaaS</u>](#lección-22--row-level-security-rls-en-un-saas)
 >
-> [<u>Lección 42: Permisos futuros con ALTER DEFAULT PRIVILEGES</u>](#lección-42-permisos-futuros-con-alter-default-privileges)
+> [<u>Lección 42: Permisos futuros con ALTER DEFAULT PRIVILEGES</u>](#lección-42--permisos-futuros-con-alter-default-privileges)
 >
-> [<u>Lección 46: Privilegios por columna y SET ROLE</u>](#lección-46-privilegios-por-columna-y-set-role)
+> [<u>Lección 46: Privilegios por columna y SET ROLE</u>](#lección-46--privilegios-por-columna-y-set-role)
 >
-> [<u>Lección 54: Membresías de rol con INHERIT y SET</u>](#lección-54-membresías-de-rol-con-inherit-y-set)
+> [<u>Lección 54: Membresías de rol con INHERIT y SET</u>](#lección-54--membresías-de-rol-con-inherit-y-set)
 
 **PL/pgSQL: funciones, procedimientos y triggers**
 
-> [<u>Lección 10: Funciones PL/pgSQL</u>](#lección-10-funciones-plpgsql)
+> [<u>Lección 10: Funciones PL/pgSQL</u>](#lección-10--funciones-plpgsql)
 >
 > [<u>Lección 11: Procedimientos almacenados con
-> CALL</u>](#lección-11-procedimientos-almacenados-con-call)
+> CALL</u>](#lección-11--procedimientos-almacenados-con-call)
 >
 > [<u>Lección 12: Triggers para controlar el
-> stock</u>](#lección-12-triggers-para-controlar-el-stock)
+> stock</u>](#lección-12--triggers-para-controlar-el-stock)
 >
 > [<u>Lección 43: Triggers por sentencia con tablas de
-> transición</u>](#lección-43-triggers-por-sentencia-con-tablas-de-transición)
+> transición</u>](#lección-43--triggers-por-sentencia-con-tablas-de-transición)
 >
-> [<u>Lección 49: Operaciones atómicas con GET DIAGNOSTICS y EXCEPTION</u>](#lección-49-operaciones-atómicas-con-get-diagnostics-y-exception)
+> [<u>Lección 49: Operaciones atómicas con GET DIAGNOSTICS y EXCEPTION</u>](#lección-49--operaciones-atómicas-con-get-diagnostics-y-exception)
 >
-> [<u>Lección 55: Funciones tabulares con RETURNS TABLE y RETURN QUERY</u>](#lección-55-funciones-tabulares-con-returns-table-y-return-query)
+> [<u>Lección 55: Funciones tabulares con RETURNS TABLE y RETURN QUERY</u>](#lección-55--funciones-tabulares-con-returns-table-y-return-query)
 >
-> [<u>Lección 56: Procedimientos por lotes con COMMIT AND CHAIN</u>](#lección-56-procedimientos-por-lotes-con-commit-and-chain)
+> [<u>Lección 56: Procedimientos por lotes con COMMIT AND CHAIN</u>](#lección-56--procedimientos-por-lotes-con-commit-and-chain)
 
 **Funciones y modelado específicos de PostgreSQL 18**
 
 > [<u>Lección 16: Columnas generadas
-> virtuales</u>](#lección-16-columnas-generadas-virtuales)
+> virtuales</u>](#lección-16--columnas-generadas-virtuales)
 >
 > [<u>Lección 17: UUIDv7: identificadores ordenables por
-> tiempo</u>](#lección-17-uuidv7-identificadores-ordenables-por-tiempo)
+> tiempo</u>](#lección-17--uuidv7-identificadores-ordenables-por-tiempo)
 >
 > [<u>Lección 18: Periodos sin solapamiento con WITHOUT
-> OVERLAPS</u>](#lección-18-periodos-sin-solapamiento-con-without-overlaps)
+> OVERLAPS</u>](#lección-18--periodos-sin-solapamiento-con-without-overlaps)
 >
 > [<u>Lección 19: Claves foráneas temporales con
-> PERIOD</u>](#lección-19-claves-foráneas-temporales-con-period)
+> PERIOD</u>](#lección-19--claves-foráneas-temporales-con-period)
 >
 > [<u>Lección 25: COPY tolerante a errores:
-> REJECT_LIMIT</u>](#lección-25-copy-tolerante-a-errores-reject_limit)
+> REJECT_LIMIT</u>](#lección-25--copy-tolerante-a-errores-reject_limit)
 >
 > [<u>Lección 26: Vistas materializadas para
-> informes</u>](#lección-26-vistas-materializadas-para-informes)
+> informes</u>](#lección-26--vistas-materializadas-para-informes)
 >
 > [<u>Lección 27: Búsquedas Unicode con
-> casefold()</u>](#lección-27-búsquedas-unicode-con-casefold)
+> casefold()</u>](#lección-27--búsquedas-unicode-con-casefold)
 >
 > [<u>Lección 28: Búsqueda aproximada con
-> pg_trgm</u>](#lección-28-búsqueda-aproximada-con-pg_trgm)
+> pg_trgm</u>](#lección-28--búsqueda-aproximada-con-pg_trgm)
 
 **Concurrencia, bloqueos y eventos**
 
-> [<u>Lección 30: Colas de trabajo con FOR UPDATE SKIP LOCKED</u>](#lección-30-colas-de-trabajo-con-for-update-skip-locked)
+> [<u>Lección 30: Colas de trabajo con FOR UPDATE SKIP LOCKED</u>](#lección-30--colas-de-trabajo-con-for-update-skip-locked)
 >
-> [<u>Lección 31: Diagnóstico de bloqueos con pg_stat_activity y pg_locks</u>](#lección-31-diagnóstico-de-bloqueos-con-pg_stat_activity-y-pg_locks)
+> [<u>Lección 31: Diagnóstico de bloqueos con pg_stat_activity y pg_locks</u>](#lección-31--diagnóstico-de-bloqueos-con-pg_stat_activity-y-pg_locks)
 >
-> [<u>Lección 32: Avisos en tiempo real con LISTEN, NOTIFY y triggers</u>](#lección-32-avisos-en-tiempo-real-con-listen-notify-y-triggers)
+> [<u>Lección 32: Avisos en tiempo real con LISTEN, NOTIFY y triggers</u>](#lección-32--avisos-en-tiempo-real-con-listen-notify-y-triggers)
 >
-> [<u>Lección 33: Patrón transactional outbox</u>](#lección-33-patrón-transactional-outbox)
+> [<u>Lección 33: Patrón transactional outbox</u>](#lección-33--patrón-transactional-outbox)
 >
-> [<u>Lección 34: Aislamiento SERIALIZABLE y reintentos</u>](#lección-34-aislamiento-serializable-y-reintentos)
+> [<u>Lección 34: Aislamiento SERIALIZABLE y reintentos</u>](#lección-34--aislamiento-serializable-y-reintentos)
 
 **Seguridad avanzada y APIs de base de datos**
 
-> [<u>Lección 35: API segura con SECURITY DEFINER</u>](#lección-35-api-segura-con-security-definer)
+> [<u>Lección 35: API segura con SECURITY DEFINER</u>](#lección-35--api-segura-con-security-definer)
 
 **Observabilidad y rendimiento avanzado**
 
-> [<u>Lección 36: Memoria de planificación y ejecución con EXPLAIN</u>](#lección-36-memoria-de-planificación-y-ejecución-con-explain)
+> [<u>Lección 36: Memoria de planificación y ejecución con EXPLAIN</u>](#lección-36--memoria-de-planificación-y-ejecución-con-explain)
 >
-> [<u>Lección 37: Encontrar consultas costosas con pg_stat_statements</u>](#lección-37-encontrar-consultas-costosas-con-pg_stat_statements)
+> [<u>Lección 37: Encontrar consultas costosas con pg_stat_statements</u>](#lección-37--encontrar-consultas-costosas-con-pg_stat_statements)
 >
-> [<u>Lección 38: Medir ANALYZE y detectar estadísticas desactualizadas</u>](#lección-38-medir-analyze-y-detectar-estadísticas-desactualizadas)
+> [<u>Lección 38: Medir ANALYZE y detectar estadísticas desactualizadas</u>](#lección-38--medir-analyze-y-detectar-estadísticas-desactualizadas)
 >
-> [<u>Lección 39: E/S por sesión con pg_stat_get_backend_io()</u>](#lección-39-es-por-sesión-con-pg_stat_get_backend_io)
+> [<u>Lección 39: E/S por sesión con pg_stat_get_backend_io()</u>](#lección-39--es-por-sesión-con-pg_stat_get_backend_io)
 >
-> [<u>Lección 40: WAL generado por sesión con pg_stat_get_backend_wal()</u>](#lección-40-wal-generado-por-sesión-con-pg_stat_get_backend_wal)
+> [<u>Lección 40: WAL generado por sesión con pg_stat_get_backend_wal()</u>](#lección-40--wal-generado-por-sesión-con-pg_stat_get_backend_wal)
 
 # Arquitectura, administración y monitorización
 
