@@ -14,7 +14,7 @@ Edición: noviembre de 2026
 
 # Índice temático
 
-Actualización incluida: lecciones 30-57 sobre concurrencia, bloqueos,
+Actualización incluida: lecciones 30-58 sobre concurrencia, bloqueos,
 eventos, serialización, seguridad avanzada, observabilidad, mantenimiento y SQL avanzado. La
 numeración 20 no aparece en el historial disponible y no se inventa.
 
@@ -59,6 +59,8 @@ numeración 20 no aparece en el historial disponible y no se inventa.
 > [<u>Lección 47: LEFT JOIN LATERAL para el mejor detalle por pedido</u>](#lección-47--left-join-lateral-para-el-mejor-detalle-por-pedido)
 >
 > [<u>Lección 50: Informes con GROUPING SETS y subtotales</u>](#lección-50--informes-con-grouping-sets-y-subtotales)
+>
+> [<u>Lección 58: El último pedido por cliente con DISTINCT ON</u>](#lección-58--el-último-pedido-por-cliente-con-distinct-on)
 
 **Funciones de ventana**
 
@@ -1322,6 +1324,157 @@ la expresión situada más a la derecha corresponde al bit menos significativo.
 Documentación oficial: [GROUPING SETS, CUBE y ROLLUP](https://www.postgresql.org/docs/18/queries-table-expressions.html),
 [función GROUPING](https://www.postgresql.org/docs/18/functions-aggregate.html)
 y [documentación de PostgreSQL 9.5](https://www.postgresql.org/docs/9.5/queries-table-expressions.html).
+
+## Lección 58 · El último pedido por cliente con DISTINCT ON
+
+[<u>↑ Volver al índice</u>](#índice-temático)
+
+### Objetivo
+
+Obtener una sola fila por cliente: la de su pedido más reciente. Usaremos
+`DISTINCT ON`, una forma compacta y específica de PostgreSQL de resolver el
+patrón «la mejor fila de cada grupo».
+
+Repaso breve: `LEFT JOIN` conserva también a los clientes que todavía no
+tienen pedidos.
+
+### Datos mínimos reproducibles
+
+```sql
+DROP TABLE IF EXISTS l58_pedidos;
+DROP TABLE IF EXISTS l58_clientes;
+
+CREATE TABLE l58_clientes (
+    cliente_id integer PRIMARY KEY,
+    nombre text NOT NULL
+);
+
+CREATE TABLE l58_pedidos (
+    pedido_id integer PRIMARY KEY,
+    cliente_id integer NOT NULL REFERENCES l58_clientes,
+    fecha date NOT NULL,
+    estado text NOT NULL CHECK (estado IN ('pendiente', 'pagado')),
+    total numeric(10,2) NOT NULL CHECK (total >= 0)
+);
+
+INSERT INTO l58_clientes VALUES
+    (1, 'Ana'),
+    (2, 'Bruno'),
+    (3, 'Carla');
+
+INSERT INTO l58_pedidos VALUES
+    (101, 1, DATE '2026-01-10', 'pagado',    300.00),
+    (102, 1, DATE '2026-02-15', 'pendiente', 450.00),
+    (103, 2, DATE '2026-03-01', 'pagado',    200.00),
+    (104, 2, DATE '2026-03-01', 'pagado',    250.00);
+```
+
+### Consulta principal
+
+```sql
+SELECT DISTINCT ON (c.cliente_id)
+       c.cliente_id,
+       c.nombre,
+       p.pedido_id,
+       p.fecha,
+       p.estado,
+       p.total
+FROM l58_clientes AS c
+LEFT JOIN l58_pedidos AS p
+  ON p.cliente_id = c.cliente_id
+ORDER BY c.cliente_id,
+         p.fecha DESC NULLS LAST,
+         p.pedido_id DESC;
+```
+
+### Resultado esperado
+
+| cliente_id | nombre | pedido_id | fecha | estado | total |
+|---:|---|---:|---|---|---:|
+| 1 | Ana | 102 | 2026-02-15 | pendiente | 450.00 |
+| 2 | Bruno | 104 | 2026-03-01 | pagado | 250.00 |
+| 3 | Carla | NULL | NULL | NULL | NULL |
+
+`DISTINCT ON (c.cliente_id)` conserva la primera fila de cada cliente después
+de ordenar. Por eso:
+
+1. `ORDER BY` comienza con la misma expresión, `c.cliente_id`;
+2. `p.fecha DESC` coloca primero el pedido más reciente;
+3. `p.pedido_id DESC` resuelve empates de fecha de forma determinista: para
+   Bruno gana el pedido `104`;
+4. `NULLS LAST` deja detrás la fila sin pedido de Carla dentro de su grupo.
+
+Sin un orden suficiente, PostgreSQL puede elegir una fila impredecible del
+grupo. El desempate es importante incluso si hoy las fechas parecen únicas.
+
+### Ejercicio práctico
+
+Devuelve el último pedido **pagado** de cada cliente, manteniendo a quienes no
+tienen ninguno pagado. Ana debe mostrar el pedido `101`, no el pendiente
+`102`; Carla debe seguir apareciendo.
+
+### Solución paso a paso
+
+1. Conserva el `LEFT JOIN` para no perder clientes.
+2. Añade `p.estado = 'pagado'` a la condición `ON`. Si se coloca en `WHERE`,
+   la fila de Carla, cuyo estado es `NULL`, queda eliminada.
+3. Mantén el mismo orden determinista por fecha e identificador.
+
+```sql
+SELECT DISTINCT ON (c.cliente_id)
+       c.cliente_id,
+       c.nombre,
+       p.pedido_id,
+       p.fecha,
+       p.estado,
+       p.total
+FROM l58_clientes AS c
+LEFT JOIN l58_pedidos AS p
+  ON p.cliente_id = c.cliente_id
+ AND p.estado = 'pagado'
+ORDER BY c.cliente_id,
+         p.fecha DESC NULLS LAST,
+         p.pedido_id DESC;
+```
+
+Resultado esperado:
+
+| cliente_id | nombre | pedido_id | fecha | estado | total |
+|---:|---|---:|---|---|---:|
+| 1 | Ana | 101 | 2026-01-10 | pagado | 300.00 |
+| 2 | Bruno | 104 | 2026-03-01 | pagado | 250.00 |
+| 3 | Carla | NULL | NULL | NULL | NULL |
+
+### ¿Cuándo usarlo?
+
+- `DISTINCT ON` es muy conciso para obtener una fila por grupo en PostgreSQL.
+- `ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...)` es más portable y
+  resulta más flexible si necesitas las primeras `N` filas de cada grupo.
+- Para datos grandes, un índice como
+  `(cliente_id, fecha DESC, pedido_id DESC)` puede ayudar, pero comprueba el
+  plan real con `EXPLAIN (ANALYZE, BUFFERS)`.
+
+### Buenas prácticas
+
+- Haz que las expresiones de `DISTINCT ON` coincidan con las expresiones
+  iniciales de `ORDER BY`.
+- Añade siempre un criterio de desempate único.
+- No confundas `DISTINCT ON` con `GROUP BY`: aquí se conserva una fila real,
+  con todas sus columnas, en vez de calcular una agregación.
+- En un `LEFT JOIN`, coloca en `ON` los filtros de la tabla derecha que no
+  deban eliminar las filas sin coincidencia.
+
+### PostgreSQL 18: novedad frente a concepto existente
+
+`DISTINCT ON` **no es una novedad de PostgreSQL 18** y no forma parte del
+estándar SQL. PostgreSQL 18 mantiene esta extensión: conserva la primera fila
+de cada grupo, exige que sus expresiones coincidan con las expresiones
+iniciales de `ORDER BY` y advierte que el resultado es impredecible si el
+orden no determina qué fila debe ir primero.
+
+Documentación oficial: [SELECT y DISTINCT ON](https://www.postgresql.org/docs/18/sql-select.html),
+[listas SELECT y eliminación de duplicados](https://www.postgresql.org/docs/18/queries-select-lists.html)
+y [ordenación de filas](https://www.postgresql.org/docs/18/queries-order.html).
 
 # Funciones de ventana
 
@@ -4482,7 +4635,7 @@ Orden sugerido si quieres repetir el curso desde cero:
 
 **Fundamentos SQL:** Lección 2, Lección 3, Lección 4, Lección 5
 
-**Consultas avanzadas:** Lección 29, Lección 41, Lección 47, Lección 50
+**Consultas avanzadas:** Lección 29, Lección 41, Lección 47, Lección 50, Lección 58
 
 **Ventanas:** Lección 6, Lección 7, Lección 24, Lección 45, Lección 51
 
