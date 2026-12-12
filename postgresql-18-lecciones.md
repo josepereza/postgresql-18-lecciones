@@ -2050,7 +2050,7 @@ SELECT g,
            ELSE 'entregado'
        END,
        (g / 100.0)::numeric(10,2)
-FROM generate_series(1, 10000) AS g;
+FROM generate_series(1, 10000) AS s(g);
 
 ANALYZE l44_pedidos;
 ```
