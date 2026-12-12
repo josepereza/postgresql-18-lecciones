@@ -14,7 +14,7 @@ Edición: noviembre de 2026
 
 # Índice temático
 
-Actualización incluida: lecciones 30-58 sobre concurrencia, bloqueos,
+Actualización incluida: lecciones 30-59 sobre concurrencia, bloqueos,
 eventos, serialización, seguridad avanzada, observabilidad, mantenimiento y SQL avanzado. La
 numeración 20 no aparece en el historial disponible y no se inventa.
 
@@ -90,6 +90,8 @@ numeración 20 no aparece en el historial disponible y no se inventa.
 > [<u>Lección 52: B-tree skip scan en PostgreSQL 18</u>](#lección-52--b-tree-skip-scan-en-postgresql-18)
 >
 > [<u>Lección 53: INCLUDE, Index Only Scan y mapa de visibilidad</u>](#lección-53--include-index-only-scan-y-mapa-de-visibilidad)
+>
+> [<u>Lección 59: Estadísticas multicolumna con CREATE STATISTICS</u>](#lección-59--estadísticas-multicolumna-con-create-statistics)
 
 **Roles, permisos y seguridad**
 
@@ -2495,6 +2497,198 @@ Documentación oficial: [Index-Only Scans y covering indexes](https://www.postgr
 [mapa de visibilidad](https://www.postgresql.org/docs/18/storage-vm.html) y
 [VACUUM rutinario](https://www.postgresql.org/docs/18/routine-vacuuming.html).
 
+## Lección 59 · Estadísticas multicolumna con CREATE STATISTICS
+
+[<u>↑ Volver al índice</u>](#índice-temático)
+
+### Objetivo
+
+Corregir una estimación equivocada del planificador cuando dos columnas están
+correlacionadas. Un índice ayuda a encontrar filas; las estadísticas ayudan al
+planificador a calcular cuántas filas encontrará y, por tanto, a elegir un
+buen plan.
+
+En esta tienda de demostración, cada cliente está asociado siempre al mismo
+usuario comercial. La correlación es intencionadamente perfecta para que la
+diferencia sea fácil de observar.
+
+### Datos mínimos reproducibles
+
+```sql
+DROP TABLE IF EXISTS l59_pedidos;
+
+CREATE TABLE l59_pedidos (
+    pedido_id integer PRIMARY KEY,
+    cliente_id integer NOT NULL,
+    usuario_id integer NOT NULL,
+    total numeric(10,2) NOT NULL
+);
+
+INSERT INTO l59_pedidos (pedido_id, cliente_id, usuario_id, total)
+SELECT g,
+       g % 100,
+       g % 100,
+       (g % 500 + 1)::numeric(10,2)
+FROM generate_series(1, 10000) AS g;
+
+ANALYZE l59_pedidos;
+```
+
+Hay 10 000 pedidos y 100 parejas distintas. Cada valor de `cliente_id`
+determina completamente el valor de `usuario_id`.
+
+Comprueba primero el resultado real:
+
+```sql
+SELECT count(*) AS pedidos
+FROM l59_pedidos
+WHERE cliente_id = 1
+  AND usuario_id = 1;
+```
+
+Resultado esperado:
+
+| pedidos |
+|---:|
+| 100 |
+
+### El problema: el planificador supone independencia
+
+```sql
+EXPLAIN (ANALYZE, TIMING OFF, BUFFERS OFF)
+SELECT *
+FROM l59_pedidos
+WHERE cliente_id = 1
+  AND usuario_id = 1;
+```
+
+La parte importante del plan será aproximadamente:
+
+```text
+Seq Scan on l59_pedidos (... rows=1 ...)
+  (... actual rows=100 ...)
+```
+
+Cada condición selecciona el 1 % de la tabla. Sin conocer la relación entre
+las columnas, el planificador multiplica `1 % × 1 %` y estima una fila. En
+realidad ambas condiciones describen el mismo conjunto y aparecen 100 filas.
+Los costes exactos pueden variar; compara `rows` con `actual rows`.
+
+### Solución con dependencias funcionales
+
+```sql
+CREATE STATISTICS l59_cliente_usuario_stats (dependencies)
+    ON cliente_id, usuario_id
+    FROM l59_pedidos;
+
+ANALYZE l59_pedidos;
+
+EXPLAIN (ANALYZE, TIMING OFF, BUFFERS OFF)
+SELECT *
+FROM l59_pedidos
+WHERE cliente_id = 1
+  AND usuario_id = 1;
+```
+
+Ahora la parte relevante debería aproximarse a:
+
+```text
+Seq Scan on l59_pedidos (... rows=100 ...)
+  (... actual rows=100 ...)
+```
+
+`CREATE STATISTICS` solo registra qué estadísticas interesan. Es `ANALYZE`
+quien lee una muestra de la tabla y las calcula. Por eso hay que ejecutar
+`ANALYZE` después de crear el objeto.
+
+### Ejercicio práctico
+
+Comprueba cuántas parejas `(cliente_id, usuario_id)` existen y consigue que el
+planificador estime correctamente el número de grupos de esta consulta:
+
+```sql
+EXPLAIN (ANALYZE, TIMING OFF, BUFFERS OFF)
+SELECT cliente_id, usuario_id, count(*)
+FROM l59_pedidos
+GROUP BY cliente_id, usuario_id;
+```
+
+### Solución paso a paso
+
+1. Comprueba el número real de grupos:
+
+```sql
+SELECT count(*) AS grupos
+FROM (
+    SELECT cliente_id, usuario_id
+    FROM l59_pedidos
+    GROUP BY cliente_id, usuario_id
+) AS combinaciones;
+```
+
+Resultado esperado:
+
+| grupos |
+|---:|
+| 100 |
+
+2. `dependencies` mejora filtros correlacionados, pero no está diseñada para
+   estimar el número de grupos. En este ejemplo, el agregado puede mostrar
+   aproximadamente `rows=1000` aunque produzca `actual rows=100`.
+
+3. Recrea el objeto añadiendo `ndistinct`, vuelve a analizar y repite el
+   `EXPLAIN`:
+
+```sql
+DROP STATISTICS l59_cliente_usuario_stats;
+
+CREATE STATISTICS l59_cliente_usuario_stats (dependencies, ndistinct)
+    ON cliente_id, usuario_id
+    FROM l59_pedidos;
+
+ANALYZE l59_pedidos;
+
+EXPLAIN (ANALYZE, TIMING OFF, BUFFERS OFF)
+SELECT cliente_id, usuario_id, count(*)
+FROM l59_pedidos
+GROUP BY cliente_id, usuario_id;
+```
+
+La línea del agregado debería mostrar valores próximos a:
+
+```text
+HashAggregate (... rows=100 ...)
+  (... actual rows=100 ...)
+```
+
+`ndistinct` informa de cuántas combinaciones distintas existen; por eso es
+apropiado para estimar agrupaciones de varias columnas.
+
+### Buenas prácticas
+
+- Crea estadísticas extendidas solo para columnas que se consultan juntas y
+  presentan una correlación importante.
+- Ejecuta `ANALYZE` después de crearlas y deja que autovacuum las actualice
+  posteriormente.
+- Usa `dependencies` para igualdades entre columnas relacionadas, `ndistinct`
+  para estimar grupos y `mcv` para combinaciones frecuentes concretas.
+- Compara siempre `rows` y `actual rows` con `EXPLAIN ANALYZE`; una estimación
+  correcta no obliga a usar un índice ni garantiza otro tipo de plan.
+- Las estadísticas extendidas de PostgreSQL 18 todavía no se emplean para
+  estimar la selectividad de condiciones que unen tablas distintas.
+
+### PostgreSQL 18: novedad frente a concepto existente
+
+`CREATE STATISTICS`, `dependencies` y `ndistinct` no son novedades de
+PostgreSQL 18: aparecieron en PostgreSQL 10. PostgreSQL 18 mantiene las
+estadísticas multivariantes y también admite listas `mcv` y estadísticas sobre
+expresiones. `CREATE STATISTICS` es una extensión de PostgreSQL y no forma
+parte del estándar SQL.
+
+Documentación oficial: [estadísticas usadas por el planificador](https://www.postgresql.org/docs/18/planner-stats.html),
+[CREATE STATISTICS](https://www.postgresql.org/docs/18/sql-createstatistics.html)
+y [ejemplos de estadísticas multivariantes](https://www.postgresql.org/docs/18/multivariate-statistics-examples.html).
+
 # Roles, permisos y seguridad
 
 Este bloque agrupa las lecciones relacionadas para estudiar el tema de
@@ -4639,7 +4833,7 @@ Orden sugerido si quieres repetir el curso desde cero:
 
 **Ventanas:** Lección 6, Lección 7, Lección 24, Lección 45, Lección 51
 
-**Rendimiento:** Lección 8, Lección 21, Lección 44, Lección 52, Lección 53
+**Rendimiento:** Lección 8, Lección 21, Lección 44, Lección 52, Lección 53, Lección 59
 
 **Seguridad:** Lección 9, Lección 22, Lección 42, Lección 46, Lección 54
 
