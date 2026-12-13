@@ -14,7 +14,7 @@ Edición: noviembre de 2026
 
 # Índice temático
 
-Actualización incluida: lecciones 30-59 sobre concurrencia, bloqueos,
+Actualización incluida: lecciones 30-60 sobre concurrencia, bloqueos,
 eventos, serialización, seguridad avanzada, observabilidad, mantenimiento y SQL avanzado. La
 numeración 20 no aparece en el historial disponible y no se inventa.
 
@@ -165,6 +165,8 @@ numeración 20 no aparece en el historial disponible y no se inventa.
 > [<u>Lección 33: Patrón transactional outbox</u>](#lección-33--patrón-transactional-outbox)
 >
 > [<u>Lección 34: Aislamiento SERIALIZABLE y reintentos</u>](#lección-34--aislamiento-serializable-y-reintentos)
+>
+> [<u>Lección 60: Bloqueos consultivos transaccionales</u>](#lección-60--bloqueos-consultivos-transaccionales)
 
 **Seguridad avanzada y APIs de base de datos**
 
@@ -4847,6 +4849,8 @@ Lección 23, Lección 48
 
 **Jerarquías:** Lección 29
 
+**Concurrencia:** Lección 30, Lección 31, Lección 32, Lección 33, Lección 34, Lección 60
+
 ## Buenas prácticas generales
 
 - Prueba primero en una base de desarrollo; EXPLAIN ANALYZE ejecuta
@@ -5195,6 +5199,251 @@ SERIALIZABLE y Serializable Snapshot Isolation existen desde versiones
 anteriores. PostgreSQL 18 mantiene el mismo principio: las transacciones
 confirmadas deben equivaler a alguna ejecución serial y los fallos 40001
 requieren reintento.
+
+## Lección 60 · Bloqueos consultivos transaccionales
+
+[<u>↑ Volver al índice</u>](#índice-temático)
+
+### Objetivo
+
+Evitar que dos procesos modifiquen simultáneamente el inventario lógico del
+mismo producto, usando una clave elegida por la aplicación.
+
+Los bloqueos consultivos, o *advisory locks*, no están asociados
+obligatoriamente a una tabla o fila. PostgreSQL gestiona el bloqueo, pero la
+aplicación decide qué significa la clave y debe respetar el convenio.
+
+### Datos mínimos reproducibles
+
+Ejecuta este bloque una sola vez:
+
+```sql
+DROP TABLE IF EXISTS l60_inventario;
+
+CREATE TABLE l60_inventario (
+    producto_id integer PRIMARY KEY,
+    nombre text NOT NULL,
+    stock integer NOT NULL CHECK (stock >= 0)
+);
+
+INSERT INTO l60_inventario VALUES
+    (42, 'SSD 1 TB', 10);
+
+SELECT producto_id, nombre, stock
+FROM l60_inventario;
+```
+
+Resultado esperado:
+
+| producto_id | nombre | stock |
+|---:|---|---:|
+| 42 | SSD 1 TB | 10 |
+
+### Prueba con dos sesiones
+
+Abre dos terminales `psql` conectadas a la misma base de datos.
+
+#### Sesión A: adquirir el bloqueo y actualizar
+
+```sql
+BEGIN;
+
+SELECT pg_advisory_xact_lock(42::bigint);
+
+UPDATE l60_inventario
+SET stock = stock + 5
+WHERE producto_id = 42
+RETURNING producto_id, stock;
+```
+
+Resultado del `UPDATE`:
+
+| producto_id | stock |
+|---:|---:|
+| 42 | 15 |
+
+Deja la transacción abierta. La clave `42` representa el producto `42`.
+`pg_advisory_xact_lock` espera hasta obtener el bloqueo y lo conserva hasta
+que termine la transacción.
+
+#### Sesión B: intentar sin esperar
+
+Mientras la sesión A sigue abierta, ejecuta:
+
+```sql
+BEGIN;
+
+SELECT pg_try_advisory_xact_lock(42::bigint) AS obtuvo_bloqueo;
+```
+
+Resultado esperado:
+
+| obtuvo_bloqueo |
+|---|
+| false |
+
+La variante `pg_try_...` devuelve inmediatamente `false`. La aplicación puede
+omitir el trabajo, reprogramarlo o mostrar que otro proceso ya lo ejecuta.
+
+```sql
+ROLLBACK;
+
+SELECT stock
+FROM l60_inventario
+WHERE producto_id = 42;
+```
+
+Resultado mientras A todavía no ha confirmado:
+
+| stock |
+|---:|
+| 10 |
+
+El bloqueo consultivo coordina procesos, pero no modifica la visibilidad MVCC:
+la sesión B no ve todavía el valor no confirmado de A.
+
+#### Confirmar A y continuar en B
+
+En la sesión A:
+
+```sql
+COMMIT;
+```
+
+Ahora, en la sesión B:
+
+```sql
+BEGIN;
+
+SELECT pg_try_advisory_xact_lock(42::bigint) AS obtuvo_bloqueo;
+
+UPDATE l60_inventario
+SET stock = stock - 2
+WHERE producto_id = 42
+RETURNING producto_id, stock;
+
+COMMIT;
+```
+
+Resultados esperados:
+
+| obtuvo_bloqueo |
+|---|
+| true |
+
+| producto_id | stock |
+|---:|---:|
+| 42 | 13 |
+
+Comprobación final:
+
+```sql
+SELECT producto_id, stock
+FROM l60_inventario;
+```
+
+| producto_id | stock |
+|---:|---:|
+| 42 | 13 |
+
+### Ejercicio práctico
+
+Usa la variante de dos claves para representar el recurso `(60, 42)`, donde
+`60` identifica el tipo «inventario» y `42` identifica el producto. Comprueba
+el bloqueo en `pg_locks` y demuestra que `ROLLBACK` lo libera.
+
+### Solución paso a paso
+
+1. Inicia una transacción y adquiere el bloqueo sin esperar:
+
+```sql
+BEGIN;
+
+SELECT pg_try_advisory_xact_lock(60, 42) AS obtuvo_bloqueo;
+```
+
+Resultado:
+
+| obtuvo_bloqueo |
+|---|
+| true |
+
+2. Observa el bloqueo de esta sesión:
+
+```sql
+SELECT locktype,
+       mode,
+       granted,
+       classid,
+       objid,
+       objsubid
+FROM pg_locks
+WHERE pid = pg_backend_pid()
+  AND locktype = 'advisory';
+```
+
+Resultado esperado:
+
+| locktype | mode | granted | classid | objid | objsubid |
+|---|---|---|---:|---:|---:|
+| advisory | ExclusiveLock | true | 60 | 42 | 2 |
+
+`objsubid = 2` indica que el bloqueo se creó con dos claves `integer`.
+
+3. Finaliza la transacción y comprueba que desaparece automáticamente:
+
+```sql
+ROLLBACK;
+
+SELECT count(*) AS bloqueos_propios
+FROM pg_locks
+WHERE pid = pg_backend_pid()
+  AND locktype = 'advisory';
+```
+
+Resultado:
+
+| bloqueos_propios |
+|---:|
+| 0 |
+
+### Bloqueo de sesión frente a bloqueo transaccional
+
+| Variante | Duración | Liberación |
+|---|---|---|
+| `pg_advisory_lock` | Sesión | `pg_advisory_unlock` o desconexión |
+| `pg_advisory_xact_lock` | Transacción | `COMMIT` o `ROLLBACK` |
+| `pg_try_advisory_xact_lock` | Transacción | Igual, pero no espera si está ocupado |
+
+Para operaciones cortas de negocio, la variante transaccional suele ser más
+segura porque no deja bloqueos vivos después de un error o `ROLLBACK`.
+
+### Buenas prácticas
+
+- Documenta cómo se construyen las claves y evita que dos recursos distintos
+  utilicen accidentalmente el mismo número.
+- Comprueba siempre el booleano devuelto por las funciones `pg_try_...` antes
+  de modificar datos.
+- Mantén la transacción corta; no esperes interacción del usuario mientras
+  conservas el bloqueo.
+- Todos los procesos deben respetar el mismo convenio: PostgreSQL no impide
+  que otro proceso actualice la tabla sin solicitar el bloqueo consultivo.
+- Usa restricciones `PRIMARY KEY`, `UNIQUE`, `CHECK` y `FOREIGN KEY` para
+  integridad. Un bloqueo consultivo coordina trabajo, pero no sustituye esas
+  restricciones.
+- Los bloqueos consumen memoria compartida y pueden inspeccionarse en
+  `pg_locks`; no generes cantidades ilimitadas.
+
+### PostgreSQL 18: novedad frente a concepto existente
+
+Los bloqueos consultivos de sesión y transacción no son una novedad de
+PostgreSQL 18; ya aparecen en la documentación de PostgreSQL 9.1. PostgreSQL
+18 mantiene claves de un `bigint` o dos `integer`, variantes compartidas y
+exclusivas, y funciones `try` que devuelven `false` en lugar de esperar.
+
+Documentación oficial: [bloqueos consultivos](https://www.postgresql.org/docs/18/explicit-locking.html#ADVISORY-LOCKS),
+[funciones de bloqueo consultivo](https://www.postgresql.org/docs/18/functions-admin.html#FUNCTIONS-ADVISORY-LOCKS)
+y [vista pg_locks](https://www.postgresql.org/docs/18/view-pg-locks.html).
 
 # Seguridad avanzada y APIs de base de datos
 
